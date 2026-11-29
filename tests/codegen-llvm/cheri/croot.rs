@@ -50,9 +50,9 @@ pub fn rust_stash(p: *const u64) {
 // on: $__cheri_root.EXPORT_SLOT = comdat any
 // on: $__cheri_root.{{.*}}FFI_SLOT = comdat any
 // on: @__cheri_root.EXPORT_SLOT = linkonce_odr hidden {{.*}}constant { ptr addrspace(200), i64 } { ptr addrspace(200) @EXPORT_SLOT, i64 16 }, section "cheri_roots", comdat
-// on: @__cheri_root.{{.*}}FFI_SLOT = linkonce_odr hidden {{.*}}constant { ptr addrspace(200), i64 } { ptr addrspace(200) @{{.*}}FFI_SLOT, i64 16 }, section "cheri_roots", comdat
-// on-NOT: FFI_CB
-// on-NOT: RUST_ONLY
+// on-NEXT: @__cheri_root.{{.*}}FFI_SLOT = linkonce_odr hidden {{.*}}constant { ptr addrspace(200), i64 } { ptr addrspace(200) @{{.*}}FFI_SLOT, i64 16 }, section "cheri_roots", comdat
+// Exactly these two descriptors: no FFI_CB or RUST_ONLY root.
+// on-NEXT: @llvm.used = appending {{.*}}[2 x ptr addrspace(200)] [ptr addrspace(200) @__cheri_root.EXPORT_SLOT, ptr addrspace(200) @__cheri_root.{{.*}}FFI_SLOT]
 // on-NOT: __cheri_croot
 // on: @cheri_register_root
 // off-NOT: cheri_roots
