@@ -16,7 +16,7 @@ use alloc::boxed::Box;
 
 // CHECK-LABEL: define {{.*}}@c_box(
 // CHECK-NOT: "mem.alloc_inbounds"
-// CHECK-SAME: "mem.box_family"="__rust_alloc" [[B:%[0-9a-z._]+]])
+// CHECK-SAME: "alloc-family"="__rust_alloc" [[B:%[0-9a-z._]+]])
 // CHECK: @llvm.cheri.cap.bounds.set.i64(ptr addrspace(200) {{.*}}[[B]], i64 32)
 #[no_mangle]
 pub extern "C" fn c_box(b: Box<[u64; 4]>) -> u64 {

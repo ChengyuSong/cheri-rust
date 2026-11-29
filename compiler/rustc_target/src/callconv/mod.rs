@@ -164,7 +164,8 @@ mod attr_impl {
             /// Emitted as the target-neutral LLVM string attribute `"mem.alloc_inbounds"`.
             const AllocInbounds = 1 << 10;
             /// CHERI M3.2 (local prototype, LLM-generated): a `Box<T>` from the `Global`
-            /// allocator. Emitted as `"mem.box_family"="__rust_alloc"`.
+            /// allocator. Emitted as `"alloc-family"="__rust_alloc"` on the parameter / return
+            /// (ABI v0.3 2.14; was `"mem.box_family"="__rust_alloc"`).
             const BoxFamily = 1 << 11;
             /// CHERI M3.2: `valid_cstr`. Emitted as `"mem.cstr"`.
             const CStr = 1 << 12;

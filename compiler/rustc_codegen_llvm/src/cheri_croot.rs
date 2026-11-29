@@ -9,14 +9,22 @@
 //! well-known non-C-root names (`ARENA`, GOT, vtables, `__cap_relocs`)
 //! stay out. core / alloc / compiler_builtins emit nothing. An empty set
 //! emits nothing, so official KPI crates (typic C-root set 0) stay
-//! byte-identical to the merged B2b trees. The table is `linkonce_odr` in
-//! section `cheri_croot` so every CGU of a crate that has entries defines
-//! the same full table (the late pass must see a constant non-zero count
-//! in the module that contains `mem.free`) and CR-2 can later concatenate
-//! more entries. The CR-3 symbol `cheri_register_root` is reserved as a
-//! declaration only, and only when the table is non-empty (a stub body
-//! would change `.text`). rustc does not clear; `-Zcheri-croot=no` emits
-//! nothing.
+//! byte-identical to the merged B2b trees. Every CGU of a crate that has
+//! entries defines all of them (the late pass must see them in the module
+//! that contains `mem.free`). The CR-3 symbol `cheri_register_root` is
+//! reserved as a declaration only, and only when the set is non-empty (a
+//! stub body would change `.text`). rustc does not clear; `-Zcheri-croot=no`
+//! emits nothing.
+//!
+//! [LLM-generated] ABI v0.3 2.8 / 2.14: the entries are no longer a
+//! `__cheri_croot` / `__cheri_croot_slots` table. Each slot gets one
+//! descriptor `{ ptr address, i64 length }` named `__cheri_root.<symbol>` in
+//! the linker section `cheri_roots` (`linkonce_odr`, hidden, in its own comdat,
+//! so the copies from several CGUs or crates fold to one). The linker defines
+//! `__start_cheri_roots` / `__stop_cheri_roots`, which the `cheri-revoke`
+//! runtime walks at every epoch; C code can add its own descriptors to the same
+//! section. The late pass reads the descriptors of its module as it read the
+//! table (and still reads an old table for one release).
 
 use rustc_abi::ExternAbi;
 use rustc_codegen_ssa::traits::*;
@@ -25,14 +33,15 @@ use rustc_hir::intravisit::{self, Visitor};
 use rustc_hir::{Expr, ExprKind, ItemKind, Node, QPath, UnOp};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::layout::LayoutOf;
 use rustc_span::def_id::{DefId, LOCAL_CRATE};
 
 use crate::context::CodegenCx;
 use crate::llvm;
 
-const CROOT_SECTION: &std::ffi::CStr = c"cheri_croot";
-const CROOT_HEADER: &str = "__cheri_croot";
-const CROOT_SLOTS: &str = "__cheri_croot_slots";
+// [LLM-generated] ABI v0.3 2.8: the root-set section and descriptor name prefix.
+const ROOTS_SECTION: &std::ffi::CStr = c"cheri_roots";
+const ROOT_PREFIX: &str = "__cheri_root.";
 const CROOT_REGISTER: &str = "cheri_register_root";
 
 fn croot_enabled(tcx: TyCtxt<'_>) -> bool {
@@ -199,49 +208,49 @@ fn collect_croot_statics(tcx: TyCtxt<'_>) -> Vec<DefId> {
     out
 }
 
-/// Emit `@__cheri_croot` / `@__cheri_croot_slots` and reserve
-/// `cheri_register_root` when this crate has typic C-root entries.
+/// Emit one `cheri_roots` descriptor per typic C-root slot and reserve
+/// `cheri_register_root` when this crate has entries.
 /// Called at the end of a CGU, after items are defined and before
-/// `llvm.used` is built, so the table is retained.
+/// `llvm.used` is built, so the descriptors are retained.
 pub(crate) fn emit_croot_table<'ll, 'tcx>(cx: &mut CodegenCx<'ll, 'tcx>) {
     let tcx = cx.tcx;
     if !croot_enabled(tcx) || skipped_crate(tcx) {
-        return;
-    }
-    if cx.get_defined_value(CROOT_HEADER).is_some() {
         return;
     }
     let slots = collect_croot_statics(tcx);
     if slots.is_empty() {
         return;
     }
-    let mut slot_vals = Vec::with_capacity(slots.len());
-    for def_id in &slots {
-        slot_vals.push(cx.get_static(*def_id));
-    }
     let ptr_ty = cx.type_ptr();
-    let n = slot_vals.len() as u64;
-    let slots_ty = cx.type_array(ptr_ty, n);
-    let slots_init = cx.const_array(ptr_ty, &slot_vals);
-    let Some(slots_g) = cx.define_global(CROOT_SLOTS, slots_ty) else {
+    let desc_ty = cx.type_struct(&[ptr_ty, cx.type_i64()], false);
+    let mut emitted = false;
+    for def_id in &slots {
+        let instance = rustc_middle::ty::Instance::mono(tcx, *def_id);
+        let name = format!("{ROOT_PREFIX}{}", tcx.symbol_name(instance).name);
+        if cx.get_defined_value(&name).is_some() {
+            continue;
+        }
+        let ty = tcx.type_of(*def_id).instantiate_identity().skip_norm_wip();
+        let len = cx.layout_of(ty).size.bytes();
+        let slot = cx.get_static(*def_id);
+        let init = cx.const_struct(&[slot, cx.const_u64(len)], false);
+        let Some(g) = cx.define_global(&name, desc_ty) else {
+            continue;
+        };
+        llvm::set_global_constant(g, true);
+        llvm::set_linkage(g, llvm::Linkage::LinkOnceODRLinkage);
+        llvm::set_visibility(g, llvm::Visibility::Hidden);
+        if tcx.sess.target.supports_comdat() {
+            llvm::SetUniqueComdat(cx.llmod, g);
+        }
+        llvm::set_section(g, ROOTS_SECTION);
+        llvm::set_initializer(g, init);
+        cx.add_used_global(g);
+        emitted = true;
+    }
+    if !emitted {
         return;
-    };
-    llvm::set_global_constant(slots_g, true);
-    llvm::set_linkage(slots_g, llvm::Linkage::LinkOnceODRLinkage);
-    llvm::set_section(slots_g, CROOT_SECTION);
-    llvm::set_initializer(slots_g, slots_init);
-    cx.add_used_global(slots_g);
-
-    let hdr_ty = cx.type_struct(&[cx.type_i64(), ptr_ty], false);
-    let hdr_init = cx.const_struct(&[cx.const_u64(n), slots_g], false);
-    let Some(hdr) = cx.define_global(CROOT_HEADER, hdr_ty) else {
-        return;
-    };
-    llvm::set_global_constant(hdr, true);
-    llvm::set_linkage(hdr, llvm::Linkage::LinkOnceODRLinkage);
-    llvm::set_section(hdr, CROOT_SECTION);
-    llvm::set_initializer(hdr, hdr_init);
-    cx.add_used_global(hdr);
+    }
 
     // Reserve the CR-3 symbol as a declaration only. A defined stub would
     // land in .text; a later CR-3 can supply the body.

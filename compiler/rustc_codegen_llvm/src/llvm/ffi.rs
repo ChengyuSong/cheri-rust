@@ -2269,6 +2269,17 @@ unsafe extern "C" {
         ValueLen: size_t,
     );
 
+    /// [LLM-generated] LLVM-C `LLVMAddModuleFlag`. `Behavior` is an LLVM-C
+    /// `LLVMModuleFlagBehavior` (Error = 0 ... AppendUnique = 5), not
+    /// `ModuleFlagMergeBehavior`.
+    pub(crate) fn LLVMAddModuleFlag<'a>(
+        M: &'a Module,
+        Behavior: c_uint,
+        Key: *const c_char,
+        KeyLen: size_t,
+        Val: &'a Metadata,
+    );
+
     /// We can't use LLVM-C's `LLVMDIBuilderCreateCompileUnit` because it hardcodes
     /// `DICompileUnit::DebugNameTableKind::Default`, but we want to be able to
     /// pass other values.

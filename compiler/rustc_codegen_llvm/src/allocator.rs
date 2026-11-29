@@ -164,6 +164,22 @@ fn create_wrapper_function(
             // -> ! DIFlagNoReturn
             attributes::apply_to_llfn(callee, llvm::AttributePlace::Function, &[no_return]);
         }
+        // [LLM-generated] ABI v0.3 2.1 / 2.14: the default deallocator the shim forwards
+        // to (`__rdl_dealloc`) is a free of the same family as the wrapper. Declare it so
+        // with the standard attributes (as `#[rustc_deallocator]` does for the wrapper), so
+        // LLVM's CHERI passes recognise it by `allockind("free")` rather than by name.
+        if attrs.flags.contains(CodegenFnAttrFlags::DEALLOCATOR) {
+            let fn_attrs = [
+                llvm::CreateAttrStringValue(cx.llcx, "alloc-family", "__rust_alloc"),
+                llvm::CreateAllocKindAttr(cx.llcx, llvm::AllocKindFlags::Free),
+            ];
+            attributes::apply_to_llfn(callee, llvm::AttributePlace::Function, &fn_attrs);
+            let arg_attrs = [
+                llvm::AttributeKind::AllocatedPointer.create_attr(cx.llcx),
+                llvm::AttributeKind::CapturesAddress.create_attr(cx.llcx),
+            ];
+            attributes::apply_to_llfn(callee, llvm::AttributePlace::Argument(0), &arg_attrs);
+        }
         llvm::set_visibility(callee, llvm::Visibility::Hidden);
 
         let args = args
