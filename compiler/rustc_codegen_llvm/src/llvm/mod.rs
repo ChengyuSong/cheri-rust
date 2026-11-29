@@ -472,6 +472,21 @@ pub(crate) fn add_module_flag_str(
     }
 }
 
+/// [LLM-generated] ABI v0.3 2.10: a module flag whose value is a tuple of strings,
+/// merged as the union (`AppendUnique`) when modules are linked.
+pub(crate) fn add_module_flag_str_set(llcx: &Context, module: &Module, key: &str, values: &[&str]) {
+    // LLVM-C `LLVMModuleFlagBehaviorAppendUnique`.
+    const APPEND_UNIQUE: c_uint = 5;
+    let mds: Vec<&Metadata> = values
+        .iter()
+        .map(|v| unsafe { LLVMMDStringInContext2(llcx, v.as_c_char_ptr(), v.len()) })
+        .collect();
+    unsafe {
+        let node = LLVMMDNodeInContext2(llcx, mds.as_ptr(), mds.len());
+        LLVMAddModuleFlag(module, APPEND_UNIQUE, key.as_c_char_ptr(), key.len(), node);
+    }
+}
+
 pub(crate) fn set_dllimport_storage_class<'ll>(v: &'ll Value) {
     unsafe {
         LLVMSetDLLStorageClass(v, DLLStorageClass::DllImport);

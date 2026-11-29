@@ -338,6 +338,46 @@ pub(crate) unsafe fn create_module<'ll>(
         }
     }
 
+    // [LLM-generated] Userspace memory-safety ABI v0.3, 2.10: what this module may contain
+    // and promises, for a link of Rust and C modules (LTO, old bitcode). abi = draft
+    // version 0 and profile = 1 (F: facts; rustc cannot know whether the revocation
+    // runtime is linked) merge as the minimum; facts is the set of fact families this
+    // module may carry under the current `-Z` switches, merged as the union.
+    if sess.target.is_like_cheri && sess.opts.unstable_opts.cheri_annotate {
+        use rustc_session::config::CheriCapBoundsChecks;
+        let z = &sess.opts.unstable_opts;
+        llvm::add_module_flag_u32(llmod, llvm::ModuleFlagMergeBehavior::Min, "cheri.memsafety.abi", 0);
+        llvm::add_module_flag_u32(
+            llmod,
+            llvm::ModuleFlagMergeBehavior::Min,
+            "cheri.memsafety.profile",
+            1,
+        );
+        let mut facts = vec!["free", "move", "loan"];
+        if z.cheri_store_into {
+            facts.push("store_into");
+        }
+        if z.cheri_owning_slots {
+            facts.push("owning");
+        }
+        if z.cheri_ffi_narrow {
+            facts.push("ffi");
+        }
+        if z.cheri_cap_bounds_checks != CheriCapBoundsChecks::Off {
+            facts.push("bounds");
+        }
+        if z.cheri_wipe_cap_words {
+            facts.push("wipe");
+        }
+        if z.cheri_croot {
+            facts.push("roots");
+        }
+        if z.cheri_noreuse || z.cheri_noreuse_slots {
+            facts.push("escape");
+        }
+        llvm::add_module_flag_str_set(llcx, llmod, "cheri.memsafety.facts", &facts);
+    }
+
     // If skipping the PLT is enabled, we need to add some module metadata
     // to ensure intrinsic calls don't use it.
     if !sess.needs_plt() {
