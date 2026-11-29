@@ -2,7 +2,7 @@
 // the same IR facts as the C header mirror (mem-contract-c): "mem.range" and a length range
 // for slices, captures(address) for a parameter borrowed for the call (a late-bound lifetime
 // used once and not in the output), a ret-borrow capture when it flows into the output,
-// "mem.box_family" for Box, "mem.alloc_inbounds" on pointer returns, and (Q-M3.1b)
+// "alloc-family" (was "mem.box_family") for Box, "mem.alloc_inbounds" on pointer returns, and (Q-M3.1b)
 // "mem.alloc_inbounds" on typed extern "C" *declarations*; extern "C" *definitions* stay
 // untrusted and are narrowed at entry (M3.0).
 //
@@ -33,9 +33,9 @@ unsafe extern "Rust" {
     // borrowed-for-the-call claim; rustc's default for a shared reference stays.
     // CHECK-DAG: declare {{.*}}@r_two(ptr {{.*}}captures(address, read_provenance) dereferenceable(4) "mem.alloc_inbounds", ptr {{.*}}captures(address, read_provenance) dereferenceable(4) "mem.alloc_inbounds")
     fn r_two<'a>(x: &'a u32, y: &'a u32);
-    // CHECK-DAG: declare {{.*}}@r_box(ptr {{.*}}noalias noundef nonnull align 8 "mem.alloc_inbounds" "mem.box_family"="__rust_alloc")
+    // CHECK-DAG: declare {{.*}}@r_box(ptr {{.*}}noalias noundef nonnull align 8 "mem.alloc_inbounds" "alloc-family"="__rust_alloc")
     fn r_box(b: Box<Pair>);
-    // CHECK-DAG: declare {{.*}}noundef nonnull align 8 "mem.alloc_inbounds" "mem.box_family"="__rust_alloc" ptr {{.*}}@r_new()
+    // CHECK-DAG: declare {{.*}}noundef nonnull align 8 "mem.alloc_inbounds" "alloc-family"="__rust_alloc" ptr {{.*}}@r_new()
     fn r_new() -> Box<Pair>;
     // CHECK-DAG: declare {{.*}}@r_opt(ptr {{.*}}noalias nofree noundef readonly align 4 captures(address) dereferenceable_or_null(4) "mem.alloc_inbounds")
     fn r_opt(x: Option<&u32>) -> u32;
@@ -45,7 +45,7 @@ unsafe extern "C" {
     // Q-M3.1b: Rust calling C through a typed declaration trusts the C side's contract.
     // CHECK-DAG: declare {{.*}}@c_peek(ptr {{.*}}captures(address) dereferenceable(4) "mem.alloc_inbounds")
     fn c_peek(x: &u32) -> u32;
-    // CHECK-DAG: declare {{.*}}@c_drop(ptr {{.*}}noalias noundef nonnull align 8 "mem.alloc_inbounds" "mem.box_family"="__rust_alloc")
+    // CHECK-DAG: declare {{.*}}@c_drop(ptr {{.*}}noalias noundef nonnull align 8 "mem.alloc_inbounds" "alloc-family"="__rust_alloc")
     fn c_drop(b: Box<Pair>);
 }
 

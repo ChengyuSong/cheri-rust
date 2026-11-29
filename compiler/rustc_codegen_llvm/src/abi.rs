@@ -84,8 +84,12 @@ fn get_attrs<'ll>(this: &ArgAttributes, cx: &CodegenCx<'ll, '_>) -> SmallVec<[&'
         attrs.push(llvm::CreateAttrString(cx.llcx, "mem.alloc_inbounds"));
     }
     // CHERI M3.2: `valid_box`'s allocator family.
+    // [LLM-generated] ABI v0.3 2.14: spelled with LLVM's standard family key on the
+    // parameter / return ("alloc-family", the value `#[rustc_deallocator]` puts on the
+    // dealloc shim); the late LLVM passes still read the old "mem.box_family" for one
+    // release.
     if regular.contains(ArgAttribute::BoxFamily) {
-        attrs.push(llvm::CreateAttrStringValue(cx.llcx, "mem.box_family", "__rust_alloc"));
+        attrs.push(llvm::CreateAttrStringValue(cx.llcx, "alloc-family", "__rust_alloc"));
     }
     if regular.contains(ArgAttribute::CStr) {
         attrs.push(llvm::CreateAttrString(cx.llcx, "mem.cstr"));
