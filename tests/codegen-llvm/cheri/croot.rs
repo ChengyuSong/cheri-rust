@@ -5,7 +5,7 @@
 // is a B2b dest not a C-root, and `-Zcheri-croot=no` emits nothing.
 // The late CHERI pass walks the table at `mem.free`. The CR-3 symbol
 // `cheri_register_root` is reserved as a declaration when the table
-// is non-empty.
+// is non-empty. (ABI v0.3: the table is now `cheri_roots` descriptors.)
 //
 //@ revisions: on off
 //@ compile-flags: -Cdebuginfo=0 -Copt-level=0
@@ -44,13 +44,19 @@ pub fn rust_stash(p: *const u64) {
     unsafe { ptr::write_volatile(&raw mut RUST_ONLY, p) }
 }
 
-// on: @__cheri_croot_slots = {{.*}}@EXPORT_SLOT{{.*}}FFI_SLOT
+// [LLM-generated] ABI v0.3 2.8: one `cheri_roots` descriptor per slot
+// (`{ address, length }`, linkonce_odr hidden, own comdat), sorted by path;
+// no `__cheri_croot` table any more.
+// on: $__cheri_root.EXPORT_SLOT = comdat any
+// on: $__cheri_root.{{.*}}FFI_SLOT = comdat any
+// on: @__cheri_root.EXPORT_SLOT = linkonce_odr hidden {{.*}}constant { ptr addrspace(200), i64 } { ptr addrspace(200) @EXPORT_SLOT, i64 16 }, section "cheri_roots", comdat
+// on: @__cheri_root.{{.*}}FFI_SLOT = linkonce_odr hidden {{.*}}constant { ptr addrspace(200), i64 } { ptr addrspace(200) @{{.*}}FFI_SLOT, i64 16 }, section "cheri_roots", comdat
 // on-NOT: FFI_CB
 // on-NOT: RUST_ONLY
-// on: @__cheri_croot =
+// on-NOT: __cheri_croot
 // on: @cheri_register_root
+// off-NOT: cheri_roots
 // off-NOT: @__cheri_croot
-// off-NOT: @__cheri_croot_slots
 // off-NOT: @cheri_register_root
 // off: ret
 pub fn keep() {
