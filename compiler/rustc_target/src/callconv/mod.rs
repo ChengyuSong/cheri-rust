@@ -164,15 +164,22 @@ mod attr_impl {
             /// Emitted as the target-neutral LLVM string attribute `"mem.alloc_inbounds"`.
             const AllocInbounds = 1 << 10;
             /// CHERI M3.2 (local prototype, LLM-generated): a `Box<T>` from the `Global`
-            /// allocator. Emitted as `"alloc-family"="__rust_alloc"` on the parameter / return
-            /// (ABI v0.3 2.14; was `"mem.box_family"="__rust_alloc"`).
+            /// allocator. Emitted as `"mem.own"="k=consume,fam=__rust_alloc,..."` on the
+            /// parameter and `"mem.own"="k=own,fam=__rust_alloc,..."` on the return (RC-63,
+            /// temporal ABI t0.2 3.1; was `"alloc-family"`, before that `"mem.box_family"`).
             const BoxFamily = 1 << 11;
-            /// CHERI M3.2: `valid_cstr`. Emitted as `"mem.cstr"`.
+            /// CHERI M3.2: `valid_cstr`. Emitted as `"mem.span"="n=z,..."` (RC-63; was
+            /// `"mem.cstr"`).
             const CStr = 1 << 12;
             /// CHERI M3.2: a borrow whose lifetime is tied to the return value: only the
             /// address may escape otherwise. Emitted as `captures(address, ret: address,
             /// provenance)`; takes precedence over the other `Captures*` levels.
             const CapturesRetBorrow = 1 << 13;
+            /// CHERI RC-63 (LLM-generated): the CHERI facts of this argument (`BoxFamily`,
+            /// `CStr`, a `range_arg` span) come from a source contract (`#[mem_contract]`,
+            /// `core::contracts::requires`), so they are emitted with `st=assumed,org=src`;
+            /// without it they come from the Rust type (`st=proved,org=type`).
+            const CheriAssumed = 1 << 14;
         }
     }
     rustc_data_structures::external_bitflags_debug! { ArgAttribute }
@@ -204,7 +211,7 @@ pub struct ArgAttributes {
     pub cheri: CheriFacts,
 }
 
-/// CHERI M3.2: where the length of a `"mem.range"` comes from.
+/// CHERI M3.2: where the length of a `"mem.span"` (RC-63; was `"mem.range"`) comes from.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum CheriRangeLen {
     /// The second half of the same `PassMode::Pair` (a `&[T]` / `&str`).
@@ -214,9 +221,9 @@ pub enum CheriRangeLen {
 }
 
 /// CHERI M3.2: at most one of
-/// - `"mem.range"` on a pointer: valid for `len * elem` bytes, `len` being the second half of
-///   the same pair (element size stored) or another Rust argument (index stored; the element
-///   size is the pointee size, recomputed in codegen);
+/// - `"mem.span"` (RC-63; was `"mem.range"`) on a pointer: valid for `len * elem` bytes, `len`
+///   being the second half of the same pair (element size stored) or another Rust argument
+///   (index stored; the element size is the pointee size, recomputed in codegen);
 /// - a slice length of `elem`-byte elements on an integer (`len * elem <= isize::MAX`).
 ///
 /// Packed in a `u16` so that `ArgAttributes` does not grow: bits 14..16 kind (0 none,

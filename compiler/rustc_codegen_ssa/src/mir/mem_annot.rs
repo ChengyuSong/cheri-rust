@@ -13,17 +13,21 @@
 //! - `%q = llvm.mem.claim(p, bytes, flags)` at the former M3.x narrow points
 //!   (export entry, untrusted call returns, `&*raw`, transmute raw->ref, memcpy/memset
 //!   operands, the library `cheri_contract_narrow` intrinsic).
-//! - `"mem.free"(p)` operand bundle on deallocator calls (`#[rustc_deallocator]`).
-//! - `!mem.last_use !{loan}` on the last use of simple loans (see `find_last_uses`).
+//! - `"mem.free"(p, i64 info)` operand bundle on deallocator calls (`#[rustc_deallocator]`);
+//!   RC-63: `info` = status proved, origin `type` (`MEM_FACT_PROVED_TYPE`).
+//! - `!mem.last_use !{loan}` on the last use of simple loans (see `find_last_uses`);
+//!   RC-63: with `!mem.status !{i64 info}` (proved, origin `type`) on the same carrier, as
+//!   on `!mem.loan` stores.
 //! - `call void @llvm.mem.fact() [ "mem.loan_into"(ptr owner_ptr_field, ptr loan_val, i64 id) ]`
 //!   after a call that may have stored loan `id` into a local `Vec`/`Box` (M7.1b). The
 //!   late pass re-reads the header and nulls only slots equal to `loan_val`. Same-value
 //!   collisions (another longer loan of the same place, or an unknown reference, in that
 //!   owner) emit nothing.
-//! - `call void @llvm.mem.fact() [ "mem.move"(ptr) ]` after a move of `Box` or `Vec`
-//!   (or `Option` of those) out of a local memory place (M7.1a). The operand is the
-//!   source slot. A scalar load records a read. A memory operand records the slot
-//!   and does not emit yet. Each later full-size copy into a different pointer, or
+//! - `call void @llvm.mem.fact() [ "mem.move"(ptr, i64 info) ]` after a move of `Box` or
+//!   `Vec` (or `Option` of those) out of a local memory place (M7.1a). The operand is the
+//!   source slot; RC-63: `info` as for `"mem.free"`. A scalar load records a read. A
+//!   memory operand records the slot and does not emit yet. Each later full-size copy
+//!   into a different pointer, or
 //!   a by-value call that is handed the slot, moves the single fact to after that
 //!   read. A partial copy retires the slot with no fact. `-Zcheri-annotate` on a
 //!   CHERI target gates it, the same as the loan facts.
@@ -52,10 +56,14 @@
 //!   *after* the fact. Facts are never emitted in core/alloc or in non-local
 //!   monomorphized functions.
 //!
-//! - `"mem.ffi_borrow"` / `"mem.ffi_retain"` parameter attributes on
-//!   data-capability arguments of `extern "C"` calls (M7.1d B3a). rustc
-//!   decides borrow vs retain; the late CHERI pass drops Global
-//!   (`candperm` of `~CHERI_PERM_GLOBAL`) on borrow arguments only.
+//! - `"mem.own"="k=borrow,..."` / `"mem.own"="k=retain,..."` parameter
+//!   attributes (RC-63, temporal ABI t0.2 3.1; were `"mem.ffi_borrow"` /
+//!   `"mem.ffi_retain"`) on data-capability arguments of `extern "C"` calls
+//!   (M7.1d B3a). rustc decides borrow vs retain; the late CHERI pass drops
+//!   Global (`candperm` of `~CHERI_PERM_GLOBAL`) on borrow arguments only.
+//!   Status: a reference passed by default is a proved borrow (`org=type`),
+//!   a raw pointer passed by default an assumed one; `into_raw` makes a
+//!   proved retain; the attribute overrides are assumed (`org=src`).
 //!   Default is borrow. Retain is automatic at `into_raw` and is implied
 //!   by skipping allocator lang items and the memcpy family. Overrides:
 //!   `#[cheri::ffi_retain]` / `#[cheri::ffi_borrow]` on the extern fn or
@@ -95,7 +103,7 @@ use rustc_middle::ty::layout::{HasTyCtxt, HasTypingEnv, LayoutOf};
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeVisitableExt};
 use rustc_span::def_id::DefId;
 use rustc_span::{sym, Symbol};
-use rustc_target::callconv::{FnAbi, PassMode};
+use rustc_target::callconv::{ArgAttribute, FnAbi, PassMode};
 
 use super::operand::{OperandRef, OperandValue};
 use super::{FunctionCx, LocalRef};
@@ -118,6 +126,10 @@ pub(crate) const CF_NULLABLE: u64 = 1 << 9;
 /// R1 addition: the claimed pointer comes from a verified producer (M3.4 inlined
 /// `Vec`/`Box` `Global` scope); the late pass may discharge the claim.
 pub(crate) const CF_VERIFIED: u64 = 1 << 10;
+/// [LLM-generated] RC-63: info word of a `"mem.free"` / `"mem.move"` fact rustc proves
+/// from the Rust types: status proved (bits 24..25 = 1), origin `type` (bits 10..12 = 4).
+/// Same layout as LLVM's `memannot::FactInfoBits` (not the claim flags above).
+pub(crate) const MEM_FACT_PROVED_TYPE: u64 = (1 << 24) | (4 << 10);
 
 // Check kinds (`CheckKind`), plus the R1 borrow flag.
 const CHK_INDEX: u64 = 0;
@@ -552,7 +564,8 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             )
         {
             self.mem_stats.frees += 1;
-            bx.set_next_call_mem_bundle("mem.free", &[p]);
+            // RC-63: the info word: a free rustc proves from the Rust types.
+            bx.set_next_call_mem_bundle("mem.free", &[p, bx.const_u64(MEM_FACT_PROVED_TYPE)]);
         }
         if let Some(loans) = self.mem_call_last_use.take() {
             self.mem_stats.last_use_calls += 1;
@@ -3369,15 +3382,30 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 if self.is_store_into_cap_ty(ty) {
                     let from_into_raw = self.mem_store_into_args.get(mir_i)
                         .is_some_and(|op| self.operand_from_into_raw(op, &mut Default::default()));
-                    let retain = if override_borrow {
-                        false
-                    } else if override_retain || from_into_raw {
-                        true
+                    let (retain, status) = if override_borrow {
+                        (false, FfiOwnStatus::Src)
+                    } else if override_retain {
+                        (true, FfiOwnStatus::Src)
+                    } else if from_into_raw {
+                        (true, FfiOwnStatus::Type)
+                    } else if matches!(ty.kind(), ty::Ref(..)) {
+                        (false, FfiOwnStatus::Type)
                     } else {
-                        false
+                        (false, FfiOwnStatus::Default)
                     };
-                    let tag = if retain { "mem.ffi_retain" } else { "mem.ffi_borrow" };
-                    bx.mem_pending_param_attr(llvm_i + off, tag);
+                    // A `valid_box` contract on the same raw pointer also carries the
+                    // allocator family ("mem.own" is one attribute per argument).
+                    let family = match &arg.mode {
+                        PassMode::Direct(a) | PassMode::Pair(a, _) => {
+                            a.regular.contains(ArgAttribute::BoxFamily)
+                        }
+                        _ => false,
+                    };
+                    bx.mem_pending_param_attr(
+                        llvm_i + off,
+                        "mem.own",
+                        ffi_own_value(retain, family, status),
+                    );
                 }
             }
             llvm_i += width;
@@ -5251,5 +5279,33 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             }
         }
         Some(true)
+    }
+}
+
+/// [LLM-generated] RC-63: where an FFI borrow/retain decision comes from.
+#[derive(Clone, Copy)]
+enum FfiOwnStatus {
+    /// The Rust type (a reference) or `into_raw`: proved.
+    Type,
+    /// `#[cheri::ffi_borrow]` / `#[cheri::ffi_retain]`: assumed, a source annotation.
+    Src,
+    /// rustc's default for a raw pointer: an assumed borrow.
+    Default,
+}
+
+/// [LLM-generated] RC-63: the `"mem.own"` value of an FFI argument (temporal ABI t0.2 3.1).
+fn ffi_own_value(retain: bool, family: bool, status: FfiOwnStatus) -> &'static str {
+    use FfiOwnStatus::*;
+    match (retain, family, status) {
+        (false, false, Type) => "k=borrow,st=proved,org=type",
+        (false, false, Src) => "k=borrow,st=assumed,org=src",
+        (false, false, Default) => "k=borrow,st=assumed",
+        (true, false, Type) => "k=retain,st=proved,org=type",
+        (true, false, Src | Default) => "k=retain,st=assumed,org=src",
+        (false, true, Type) => "k=borrow,fam=__rust_alloc,st=proved,org=type",
+        (false, true, Src) => "k=borrow,fam=__rust_alloc,st=assumed,org=src",
+        (false, true, Default) => "k=borrow,fam=__rust_alloc,st=assumed",
+        (true, true, Type) => "k=retain,fam=__rust_alloc,st=proved,org=type",
+        (true, true, Src | Default) => "k=retain,fam=__rust_alloc,st=assumed,org=src",
     }
 }

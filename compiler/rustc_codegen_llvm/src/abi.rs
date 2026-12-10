@@ -59,7 +59,11 @@ const CAPTURES_ATTRIBUTES: [(ArgAttribute, llvm::AttributeKind); 3] = [
     (ArgAttribute::CapturesReadOnly, llvm::AttributeKind::CapturesReadOnly),
 ];
 
-fn get_attrs<'ll>(this: &ArgAttributes, cx: &CodegenCx<'ll, '_>) -> SmallVec<[&'ll Attribute; 8]> {
+fn get_attrs<'ll>(
+    this: &ArgAttributes,
+    cx: &CodegenCx<'ll, '_>,
+    place: AttributePlace,
+) -> SmallVec<[&'ll Attribute; 8]> {
     let mut regular = this.regular;
 
     let mut attrs = SmallVec::new();
@@ -84,15 +88,30 @@ fn get_attrs<'ll>(this: &ArgAttributes, cx: &CodegenCx<'ll, '_>) -> SmallVec<[&'
         attrs.push(llvm::CreateAttrString(cx.llcx, "mem.alloc_inbounds"));
     }
     // CHERI M3.2: `valid_box`'s allocator family.
-    // [LLM-generated] ABI v0.3 2.14: spelled with LLVM's standard family key on the
-    // parameter / return ("alloc-family", the value `#[rustc_deallocator]` puts on the
-    // dealloc shim); the late LLVM passes still read the old "mem.box_family" for one
-    // release.
+    // [LLM-generated] RC-63 (temporal ABI t0.2 3.1): an ownership fact, "mem.own", with
+    // the family of `#[rustc_deallocator]`'s shim: the callee consumes a Box parameter,
+    // the caller owns a Box return. Proved for a Rust `Box<T>`, assumed for a source
+    // contract. The late LLVM passes still read the old "alloc-family" / "mem.box_family"
+    // parameter spellings for one release.
+    let assumed = regular.contains(ArgAttribute::CheriAssumed);
     if regular.contains(ArgAttribute::BoxFamily) {
-        attrs.push(llvm::CreateAttrStringValue(cx.llcx, "alloc-family", "__rust_alloc"));
+        let v = match (matches!(place, AttributePlace::ReturnValue), assumed) {
+            (false, false) => "k=consume,fam=__rust_alloc,st=proved,org=type",
+            (false, true) => "k=consume,fam=__rust_alloc,st=assumed,org=src",
+            (true, false) => "k=own,fam=__rust_alloc,st=proved,org=type",
+            (true, true) => "k=own,fam=__rust_alloc,st=assumed,org=src",
+        };
+        attrs.push(llvm::CreateAttrStringValue(cx.llcx, "mem.own", v));
     }
+    // RC-63 (spatial ABI s0.3 decision 1): `valid_cstr` is an assumed "mem.span" with a
+    // NUL-terminated extent (was "mem.cstr").
     if regular.contains(ArgAttribute::CStr) {
-        attrs.push(llvm::CreateAttrString(cx.llcx, "mem.cstr"));
+        let v = if regular.contains(ArgAttribute::NonNull) {
+            "n=z,esz=1,acc=r,nn,st=assumed,org=src"
+        } else {
+            "n=z,esz=1,acc=r,st=assumed,org=src"
+        };
+        attrs.push(llvm::CreateAttrStringValue(cx.llcx, "mem.span", v));
     }
     // Only apply remaining attributes when optimizing
     if cx.sess().opts.optimize != config::OptLevel::No {
@@ -136,7 +155,7 @@ fn get_attrs<'ll>(this: &ArgAttributes, cx: &CodegenCx<'ll, '_>) -> SmallVec<[&'
 
 impl ArgAttributesExt for ArgAttributes {
     fn apply_attrs_to_llfn(&self, idx: AttributePlace, cx: &CodegenCx<'_, '_>, llfn: &Value) {
-        let attrs = get_attrs(self, cx);
+        let attrs = get_attrs(self, cx, idx);
         attributes::apply_to_llfn(llfn, idx, &attrs);
     }
 
@@ -146,7 +165,7 @@ impl ArgAttributesExt for ArgAttributes {
         cx: &CodegenCx<'_, '_>,
         callsite: &Value,
     ) {
-        let attrs = get_attrs(self, cx);
+        let attrs = get_attrs(self, cx, idx);
         attributes::apply_to_callsite(callsite, idx, &attrs);
     }
 }
@@ -500,8 +519,11 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
         }
         attributes::apply_to_llfn(llfn, llvm::AttributePlace::Function, &{ func_attrs });
 
-        // CHERI M3.2: LLVM index of each Rust argument's first part, for `"mem.range"`.
+        // CHERI M3.2: LLVM index of each Rust argument's first part, for `"mem.span"`.
         let llidx = cheri_llvm_arg_starts(self);
+        // [LLM-generated] RC-63 (spatial ABI s0.3 decision 1): the extent is a "mem.span"
+        // (was "mem.range"="<len>:<esz>"): proved for a Rust `&[T]` / `&str` (its length is
+        // the pair's second half), assumed for a raw `(ptr, len)` source contract.
         let cheri_range = |attrs: &ArgAttributes,
                            place: AttributePlace,
                            pair_next: Option<u32>,
@@ -512,16 +534,27 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
             else {
                 return;
             };
-            let len_idx = match len {
-                CheriRangeLen::PairNext => pair_next,
-                CheriRangeLen::Arg(a) => llidx.get(a as usize).copied().flatten(),
+            let (len_idx, status) = match len {
+                CheriRangeLen::PairNext => (pair_next, "st=proved,org=type"),
+                CheriRangeLen::Arg(a) => {
+                    (llidx.get(a as usize).copied().flatten(), "st=assumed,org=src")
+                }
             };
             if let Some(li) = len_idx {
-                let v = format!("{li}:{}", size.bytes());
+                let acc = match *ty.kind() {
+                    ty::Ref(_, _, m) | ty::RawPtr(_, m) if m.is_mut() => "rw",
+                    _ => "r",
+                };
+                let nn = if attrs.regular.contains(ArgAttribute::NonNull) { ",nn" } else { "" };
+                let al = match attrs.pointee_align {
+                    Some(a) if a.bytes() > 1 => format!(",al={}", a.bytes()),
+                    _ => String::new(),
+                };
+                let v = format!("n=a{li},esz={},acc={acc}{nn}{al},{status}", size.bytes());
                 attributes::apply_to_llfn(
                     llfn,
                     place,
-                    &[llvm::CreateAttrStringValue(cx.llcx, "mem.range", &v)],
+                    &[llvm::CreateAttrStringValue(cx.llcx, "mem.span", &v)],
                 );
             }
         };

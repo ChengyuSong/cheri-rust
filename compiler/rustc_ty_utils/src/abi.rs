@@ -784,7 +784,8 @@ fn make_thin_self_ptr<'tcx>(
 // facts of `arg_attrs_for_rust_scalar` with the ones that need the whole
 // signature:
 // - typed signatures: lifetime-derived captures for `&T` / `&mut T` /
-//   `Option<&T>` / `&[T]` parameters, and `"mem.range"` on Rust-ABI `&[T]`;
+//   `Option<&T>` / `&[T]` parameters, and a proved `"mem.span"` (RC-63; was
+//   `"mem.range"`) on Rust-ABI `&[T]`;
 // - raw-pointer type contracts (`#[rustc_mem_contract]`, injected by
 //   `core::contracts::{requires, mem_contract}`), mapped exactly as the C
 //   mirror (`mem_contract.h` + LLVM `mem-contract-c`).
@@ -926,6 +927,8 @@ fn cheri_contract_facts<'tcx>(
             (false, None) => continue,
         };
         let PassMode::Direct(attrs) = &mut arg.mode else { continue };
+        // RC-63: a source contract is an assumed fact (`st=assumed,org=src`).
+        attrs.regular |= ArgAttribute::CheriAssumed;
         if is_slice && let Some(l) = len {
             attrs.cheri = CheriFacts::range_arg(l);
         }
