@@ -1188,3 +1188,85 @@ fn cheri_contract_canon<'tcx>(
     }
     (!out.is_empty()).then(|| out.join(";"))
 }
+
+/// [LLM-generated] RC-64 (spatial ABI s0.3 rule 4, s6.2): at a call to a function with a
+/// `#[requires]` / `#[mem_contract]` pointer contract, each parameter claim becomes an
+/// assumed "mem.span" on the call-site argument plus
+/// `"mem.claim.src"="valid_slice(p, n) of sum_raw at src/lib.rs:12:1"`. LLVM's
+/// cheri-safety-claims pass proves it from the caller's proved facts or hands it to the
+/// late CHERI lowering as an untrusted claim. A `valid_box` claim and return contracts
+/// get no call-site span (a box is an ownership fact; a return is the callee's claim).
+pub(crate) fn cheri_apply_claim_sites<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+    callsite: &'ll Value,
+    instance: ty::Instance<'tcx>,
+) {
+    use rustc_attr_ir::find_attr;
+    let tcx = cx.tcx;
+    if !tcx.sess.target.is_like_cheri {
+        return;
+    }
+    let ty::InstanceKind::Item(def_id) = instance.def else { return };
+    if !matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn) {
+        return;
+    }
+    let Some(canons) = find_attr!(tcx, def_id, RustcMemContract(v) => v.clone()) else { return };
+    let llidx = cheri_llvm_arg_starts(fn_abi);
+    let names = tcx.fn_arg_idents(def_id);
+    let name = |i: usize| -> String {
+        names.get(i).copied().flatten().map(|id| id.to_string()).unwrap_or_else(|| format!("arg{i}"))
+    };
+    let (file, line, col, _, _) = tcx.sess.source_map().span_to_location_info(tcx.def_span(def_id));
+    let at = match file {
+        Some(f) => format!("{}:{line}:{col}", f.name.prefer_remapped_unconditionally()),
+        None => "<unknown>".to_string(),
+    };
+    let callee = tcx.item_name(def_id);
+    for canon in canons.iter() {
+        for item in canon.as_str().split(';').filter(|s| !s.is_empty()) {
+            let Some((kind, rest)) = item.split_once('(') else { continue };
+            let args: Vec<&str> = rest.trim_end_matches(')').split(',').collect();
+            if !matches!(kind, "slice" | "slice_mut" | "ref" | "ref_mut" | "cstr") {
+                continue;
+            }
+            let Some(p) = args.first().and_then(|a| a.parse::<usize>().ok()) else { continue };
+            let Some(arg) = fn_abi.args.get(p) else { continue };
+            let Some(Some(lp)) = llidx.get(p).copied() else { continue };
+            if !matches!(arg.mode, PassMode::Direct(_)) {
+                continue;
+            }
+            let acc = if kind.ends_with("_mut") { "rw" } else { "r" };
+            let (span, claim) = if kind == "cstr" {
+                ("n=z,esz=1,acc=r,nn,st=assumed,org=src".to_string(), format!("valid_cstr({})", name(p)))
+            } else {
+                let Some(pointee) = arg.layout.ty.builtin_deref(true) else { continue };
+                let l = cx.layout_of(pointee);
+                if !l.is_sized() || l.size.bytes() == 0 {
+                    continue;
+                }
+                let al = match l.align.abi.bytes() {
+                    a if a > 1 => format!(",al={a}"),
+                    _ => String::new(),
+                };
+                let (n, claim) = if kind.starts_with("slice") {
+                    let Some(len) = args.get(1).and_then(|a| a.parse::<usize>().ok()) else { continue };
+                    let Some(Some(ll)) = llidx.get(len).copied() else { continue };
+                    (format!("a{ll}"), format!("valid_{kind}({}, {})", name(p), name(len)))
+                } else {
+                    ("c1".to_string(), format!("valid_{kind}({})", name(p)))
+                };
+                (format!("n={n},esz={},acc={acc},nn{al},st=assumed,org=src", l.size.bytes()), claim)
+            };
+            let src = format!("{claim} of {callee} at {at}");
+            attributes::apply_to_callsite(
+                callsite,
+                llvm::AttributePlace::Argument(lp),
+                &[
+                    llvm::CreateAttrStringValue(cx.llcx, "mem.span", &span),
+                    llvm::CreateAttrStringValue(cx.llcx, "mem.claim.src", &src),
+                ],
+            );
+        }
+    }
+}

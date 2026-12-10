@@ -526,6 +526,9 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         };
         if let Some(fn_abi) = fn_abi {
             fn_abi.apply_attrs_callsite(self, invoke);
+            if let Some(inst) = instance {
+                crate::abi::cheri_apply_claim_sites(self.cx, fn_abi, invoke, inst);
+            }
         }
         self.apply_pending_param_attrs(invoke);
         if let Some(loans) = mem_last_use {
@@ -2010,6 +2013,9 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
 
         if let Some(fn_abi) = fn_abi {
             fn_abi.apply_attrs_callsite(self, call);
+            if let Some(inst) = callee_instance {
+                crate::abi::cheri_apply_claim_sites(self.cx, fn_abi, call, inst);
+            }
         }
         self.apply_pending_param_attrs(call);
         if let Some(loans) = mem_last_use {
