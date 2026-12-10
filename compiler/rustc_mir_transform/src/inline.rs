@@ -817,6 +817,20 @@ fn check_codegen_attributes<'tcx, I: Inliner<'tcx>>(
 
     inliner.check_codegen_attributes_extra(callee_attrs)?;
 
+    // [LLM-generated] RC-64: a call to a function with a `#[requires]` /
+    // `#[mem_contract]` pointer contract carries the SAFETY claims that codegen writes at
+    // the call site for LLVM's cheri-safety-claims prover; MIR inlining would drop them.
+    // The call is kept (LLVM inlines it after the prover). core/alloc/std functions are
+    // still inlined: their contracts are claims inside their bodies
+    // (`cheri_contract_narrow`), which survive inlining.
+    let callee_def_id = callsite.callee.def_id();
+    if tcx.sess.target.is_like_cheri
+        && !matches!(tcx.crate_name(callee_def_id.krate).as_str(), "core" | "alloc" | "std")
+        && rustc_hir::find_attr!(tcx, callee_def_id, RustcMemContract(..))
+    {
+        return Err("CHERI SAFETY claim at the call site");
+    }
+
     // Reachability pass defines which functions are eligible for inlining. Generally inlining
     // other functions is incorrect because they could reference symbols that aren't exported.
     let is_generic = callsite.callee.args.non_erasable_generics().next().is_some();
