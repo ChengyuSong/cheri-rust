@@ -20,24 +20,27 @@
 use core::contracts::{mem_contract, requires, valid_slice};
 use core::ffi::c_char;
 
+// [LLM-generated] RC-64 (spatial ABI s0.3 rule 4): an assumed contract gives only
+// the assumed "mem.span" (nn/al live inside it); no nonnull/align/dereferenceable,
+// noalias/nofree/readonly, captures, range or "mem.alloc_inbounds" come from it.
 unsafe extern "C" {
-    // CHECK-DAG: declare {{.*}}@c_crc(ptr {{.*}}noalias nofree noundef nonnull readonly captures(address) "mem.alloc_inbounds" "mem.span"="n=a1,esz=1,acc=r,nn,st=assumed,org=src", i64 noundef range(i64 0, -9223372036854775808)) {{.*}}#[[CRC:[0-9]+]]
+    // CHECK-DAG: declare {{.*}}@c_crc(ptr {{.*}}noundef "mem.span"="n=a1,esz=1,acc=r,nn,st=assumed,org=src", i64 noundef) {{.*}}#[[CRC:[0-9]+]]
     #[mem_contract(requires(valid_slice::<u8>(p, n)))]
     fn c_crc(p: *const u8, n: usize) -> u32;
-    // CHECK-DAG: declare {{.*}}@c_reg(ptr {{.*}}captures(address, read_provenance) dereferenceable(4) "mem.alloc_inbounds") {{.*}}#[[REG:[0-9]+]]
+    // CHECK-DAG: declare {{.*}}@c_reg(ptr {{.*}}noundef "mem.span"="n=c1,esz=4,acc=r,nn,al=4,st=assumed,org=src") {{.*}}#[[REG:[0-9]+]]
     #[mem_contract(requires(valid_ref::<u32>(x)), keep(x))]
     fn c_reg(x: *const u32);
-    // CHECK-DAG: declare {{.*}}noundef nonnull align 4 "mem.alloc_inbounds" ptr {{.*}}@c_first(ptr {{.*}}noalias nofree noundef nonnull align 4 captures(address, ret: address, provenance) "mem.alloc_inbounds" "mem.span"="n=a1,esz=4,acc=rw,nn,al=4,st=assumed,org=src", i64 noundef range(i64 0, 2305843009213693952)) {{.*}}#[[FIRST:[0-9]+]]
+    // CHECK-DAG: declare {{.*}}noundef ptr {{.*}}@c_first(ptr {{.*}}noundef "mem.span"="n=a1,esz=4,acc=rw,nn,al=4,st=assumed,org=src", i64 noundef) {{.*}}#[[FIRST:[0-9]+]]
     #[mem_contract(
         requires(valid_slice_mut::<u32>(p, n)),
         ret = valid_ref_mut::<u32>(ret),
         ret_borrows(p)
     )]
     fn c_first(p: *mut u32, n: usize) -> *mut u32;
-    // CHECK-DAG: declare {{.*}}noundef nonnull align 4 "mem.alloc_inbounds" "mem.span"="n=a0,esz=4,acc=r,nn,al=4,st=assumed,org=src" ptr {{.*}}@c_table(i64 noundef range(i64 0, 2305843009213693952)) {{.*}}#[[TABLE:[0-9]+]]
+    // CHECK-DAG: declare {{.*}}noundef "mem.span"="n=a0,esz=4,acc=r,nn,al=4,st=assumed,org=src" ptr {{.*}}@c_table(i64 noundef) {{.*}}#[[TABLE:[0-9]+]]
     #[mem_contract(ret = valid_slice::<u32>(ret, n))]
     fn c_table(n: usize) -> *const u32;
-    // CHECK-DAG: declare {{.*}}@c_strlen(ptr {{.*}}captures(address) "mem.alloc_inbounds" "mem.span"="n=z,esz=1,acc=r,nn,st=assumed,org=src") {{.*}}#[[STRLEN:[0-9]+]]
+    // CHECK-DAG: declare {{.*}}@c_strlen(ptr {{.*}}noundef "mem.span"="n=z,esz=1,acc=r,nn,st=assumed,org=src") {{.*}}#[[STRLEN:[0-9]+]]
     #[mem_contract(requires(valid_cstr(s)))]
     fn c_strlen(s: *const c_char) -> usize;
 }
@@ -45,7 +48,7 @@ unsafe extern "C" {
 // checks_no-DAG: define {{.*}}@sum_raw(ptr {{.*}}noundef "mem.span"="n=a1,esz=8,acc=r,st=assumed,org=src" %p, i64 noundef %n) {{.*}}#[[DEF:[0-9]+]]
 // checks_yes-DAG: define {{.*}}@sum_raw(ptr {{.*}}noundef "mem.span"="n=a1,esz=8,acc=r,st=assumed,org=src" %{{.*}}, i64 noundef %{{.*}}) {{.*}}#[[DEF:[0-9]+]]
 // checks_yes-DAG: call {{.*}}contract_check_requires
-// deffacts-DAG: define {{.*}}@sum_raw(ptr {{.*}}noalias nofree noundef nonnull readonly align 8 captures(address) "mem.alloc_inbounds" "mem.span"="n=a1,esz=8,acc=r,nn,al=8,st=assumed,org=src" %p, i64 noundef range(i64 0, 1152921504606846976) %n) {{.*}}#[[DEF:[0-9]+]]
+// deffacts-DAG: define {{.*}}@sum_raw(ptr {{.*}}noundef "mem.span"="n=a1,esz=8,acc=r,nn,al=8,st=assumed,org=src" %p, i64 noundef %n) {{.*}}#[[DEF:[0-9]+]]
 #[requires(valid_slice::<u64>(p, n))]
 #[no_mangle]
 pub unsafe fn sum_raw(p: *const u64, n: usize) -> u64 {

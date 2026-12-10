@@ -970,13 +970,7 @@ fn cheri_contract_facts<'tcx>(
                 cheri_set_captures(attrs, claim);
             }
         }
-        if is_slice
-            && let Some(l) = len
-            && size != Size::ZERO
-            && let PassMode::Direct(la) = &mut fn_abi.args[l].mode
-        {
-            la.regular |= ArgAttribute::NoUndef;
-            la.cheri = CheriFacts::len_elem(size);
-        }
+        // [LLM-generated] RC-64 (spatial ABI s0.3 rule 4): the length of an assumed slice
+        // contract gets no `noundef` and no `range` (was `CheriFacts::len_elem`).
     }
 }

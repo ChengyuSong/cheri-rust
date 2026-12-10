@@ -74,7 +74,15 @@ fn get_attrs<'ll>(
             attrs.push(llattr.create_attr(cx.llcx));
         }
     }
-    if let Some(align) = this.pointee_align {
+    // [LLM-generated] RC-64 (spatial ABI s0.3 rule 4): a source contract is an assumed
+    // fact and may only add protection. Its nullness and alignment live in our own
+    // "mem.span"; no standard attribute LLVM would trust (align, nonnull,
+    // dereferenceable, noalias, readonly, noundef, nofree, captures) and no
+    // "mem.alloc_inbounds", which lets the late pass skip narrows.
+    let assumed = regular.contains(ArgAttribute::CheriAssumed);
+    if let Some(align) = this.pointee_align
+        && !assumed
+    {
         attrs.push(llvm::CreateAlignmentAttr(cx.llcx, align.bytes()));
     }
     match this.arg_ext {
@@ -84,7 +92,7 @@ fn get_attrs<'ll>(
     }
 
     // CHERI M2 (local prototype): semantic fact for CheriSkipNarrow, emitted at every opt level.
-    if regular.contains(ArgAttribute::AllocInbounds) {
+    if regular.contains(ArgAttribute::AllocInbounds) && !assumed {
         attrs.push(llvm::CreateAttrString(cx.llcx, "mem.alloc_inbounds"));
     }
     // CHERI M3.2: `valid_box`'s allocator family.
@@ -93,7 +101,6 @@ fn get_attrs<'ll>(
     // the caller owns a Box return. Proved for a Rust `Box<T>`, assumed for a source
     // contract. The late LLVM passes still read the old "alloc-family" / "mem.box_family"
     // parameter spellings for one release.
-    let assumed = regular.contains(ArgAttribute::CheriAssumed);
     if regular.contains(ArgAttribute::BoxFamily) {
         let v = match (matches!(place, AttributePlace::ReturnValue), assumed) {
             (false, false) => "k=consume,fam=__rust_alloc,st=proved,org=type",
@@ -113,9 +120,27 @@ fn get_attrs<'ll>(
         };
         attrs.push(llvm::CreateAttrStringValue(cx.llcx, "mem.span", v));
     }
+    // RC-64: a `valid_ref` / `valid_ref_mut` parameter contract is one element, as an
+    // assumed "mem.span" (was dereferenceable).
+    let deref = this.pointee_size.bytes();
+    if assumed && deref != 0 && !matches!(place, AttributePlace::ReturnValue) {
+        let acc = if regular.contains(ArgAttribute::ReadOnly) { "r" } else { "rw" };
+        let nn = if regular.contains(ArgAttribute::NonNull) { ",nn" } else { "" };
+        let al = match this.pointee_align {
+            Some(a) if a.bytes() > 1 => format!(",al={}", a.bytes()),
+            _ => String::new(),
+        };
+        let v = format!("n=c1,esz={deref},acc={acc}{nn}{al},st=assumed,org=src");
+        attrs.push(llvm::CreateAttrStringValue(cx.llcx, "mem.span", &v));
+    }
     // Only apply remaining attributes when optimizing
-    if cx.sess().opts.optimize != config::OptLevel::No {
-        let deref = this.pointee_size.bytes();
+    if cx.sess().opts.optimize != config::OptLevel::No && assumed {
+        // A raw pointer or integer argument is `noundef` by Rust's validity rules,
+        // whatever the contract says; nothing else is emitted for it.
+        if regular.contains(ArgAttribute::NoUndef) {
+            attrs.push(llvm::AttributeKind::NoUndef.create_attr(cx.llcx));
+        }
+    } else if cx.sess().opts.optimize != config::OptLevel::No {
         // dereferenceable in LLVM currently implies nofree, so only emit dereferenceable if nofree
         // is also set.
         if deref != 0 && regular.contains(ArgAttribute::NoFree) {
