@@ -1201,6 +1201,7 @@ pub(crate) fn cheri_apply_claim_sites<'ll, 'tcx>(
     fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
     callsite: &'ll Value,
     instance: ty::Instance<'tcx>,
+    caller_llfn: &'ll Value,
 ) {
     use rustc_attr_ir::find_attr;
     let tcx = cx.tcx;
@@ -1223,6 +1224,15 @@ pub(crate) fn cheri_apply_claim_sites<'ll, 'tcx>(
         None => "<unknown>".to_string(),
     };
     let callee = tcx.item_name(def_id);
+    // RC-64: a claim at a call inside core/alloc/std's own code (also when instantiated
+    // in a user crate) is marked "mem.claim.lib": counted and enforced like any other,
+    // reported only with -cheri-safety-claims-show-lib.
+    // `any` over the map is order-independent (one llfn has one instance).
+    #[allow(rustc::potential_query_instability)]
+    let caller_is_lib = cx.instances.borrow().iter().any(|(inst, &v)| {
+        std::ptr::eq(v, caller_llfn)
+            && matches!(tcx.crate_name(inst.def_id().krate).as_str(), "core" | "alloc" | "std")
+    });
     for canon in canons.iter() {
         for item in canon.as_str().split(';').filter(|s| !s.is_empty()) {
             let Some((kind, rest)) = item.split_once('(') else { continue };
@@ -1267,6 +1277,13 @@ pub(crate) fn cheri_apply_claim_sites<'ll, 'tcx>(
                     llvm::CreateAttrStringValue(cx.llcx, "mem.claim.src", &src),
                 ],
             );
+            if caller_is_lib {
+                attributes::apply_to_callsite(
+                    callsite,
+                    llvm::AttributePlace::Argument(lp),
+                    &[llvm::CreateAttrString(cx.llcx, "mem.claim.lib")],
+                );
+            }
         }
     }
 }

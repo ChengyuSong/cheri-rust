@@ -527,7 +527,7 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         if let Some(fn_abi) = fn_abi {
             fn_abi.apply_attrs_callsite(self, invoke);
             if let Some(inst) = instance {
-                crate::abi::cheri_apply_claim_sites(self.cx, fn_abi, invoke, inst);
+                crate::abi::cheri_apply_claim_sites(self.cx, fn_abi, invoke, inst, self.llfn());
             }
         }
         self.apply_pending_param_attrs(invoke);
@@ -2014,7 +2014,7 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         if let Some(fn_abi) = fn_abi {
             fn_abi.apply_attrs_callsite(self, call);
             if let Some(inst) = callee_instance {
-                crate::abi::cheri_apply_claim_sites(self.cx, fn_abi, call, inst);
+                crate::abi::cheri_apply_claim_sites(self.cx, fn_abi, call, inst, self.llfn());
             }
         }
         self.apply_pending_param_attrs(call);
