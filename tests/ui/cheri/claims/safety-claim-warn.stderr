@@ -1,0 +1,4 @@
+warning: SAFETY claim valid_slice(p, n) of sum_raw at $DIR/safety-claim-warn.rs:12:1 is not proved at the call in 'from_raw'; enforced by a bounds narrow
+
+warning: 1 warning emitted
+
