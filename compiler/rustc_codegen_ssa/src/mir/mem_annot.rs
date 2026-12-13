@@ -126,6 +126,13 @@ pub(crate) const CF_NULLABLE: u64 = 1 << 9;
 /// R1 addition: the claimed pointer comes from a verified producer (M3.4 inlined
 /// `Vec`/`Box` `Global` scope); the late pass may discharge the claim.
 pub(crate) const CF_VERIFIED: u64 = 1 << 10;
+/// [LLM-generated] Init ABI i0.1 3.1 (`CF_Init`): the claimed bytes are claimed to hold an
+/// initialised value of the claimed type. Only with `CF_UNTRUSTED`, only for types with a
+/// non-null pointer (`init_needs_tags`); the late stage tag-checks the claim-derived
+/// non-null capability loads (CheriSpecLowering, `-cheri-init-claim-check`).
+/// [LLM-generated] `CF_CheckOnly` (MemAnnot.h): checked, never narrowed.
+pub(crate) const CF_CHECK_ONLY: u64 = 1 << 11;
+pub(crate) const CF_INIT: u64 = 1 << 12;
 /// [LLM-generated] RC-63: info word of a `"mem.free"` / `"mem.move"` fact rustc proves
 /// from the Rust types: status proved (bits 24..25 = 1), origin `type` (bits 10..12 = 4).
 /// Same layout as LLVM's `memannot::FactInfoBits` (not the claim flags above).
@@ -447,7 +454,17 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         let pointee = local_ty.builtin_deref(true).unwrap();
         let Some((bytes, _)) = self.mem_claim_bytes(bx, pointee, op.val) else { return op };
         let verified = self.cheri_verified_producer(self.current_source_scope.get());
-        let flags = CK_RAW_REF | CF_UNTRUSTED | if verified { CF_VERIFIED } else { 0 };
+        // [LLM-generated] Init ABI i0.1 4: a shared `&*raw` (the `[MaybeUninit<T>; N]` to
+        // `&[T; N]` buffer cast) or the `&mut *raw` of `ptr::drop_in_place` (dropping reads
+        // the value; drop glue itself takes `&mut T`) claims the pointee initialised. Not a
+        // plain `&mut *raw`: it may be the way the storage gets written.
+        let shared = matches!(op.layout.ty.kind(), ty::Ref(..)) && !op.layout.ty.is_mutable_ptr();
+        let in_drop = self.in_diagnostic_scope(self.current_source_scope.get(), "ptr_drop_in_place");
+        let init = (shared || in_drop) && self.init_needs_tags(pointee);
+        let flags = CK_RAW_REF
+            | CF_UNTRUSTED
+            | if verified { CF_VERIFIED } else { 0 }
+            | if init { CF_INIT } else { 0 };
         let val = self.mem_claim_val(bx, op.val, bytes, flags);
         OperandRef { val, layout: op.layout, move_annotation: None }
     }
@@ -464,6 +481,16 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             return op;
         }
         let src_ty = src_ty.peel_refs();
+        // [LLM-generated] Init ABI i0.1 4: `Box::<MaybeUninit<T>>::assume_init` is a transmute
+        // `Box<MaybeUninit<T>>` -> `Box<T>`: a check-only init claim on the box pointer.
+        if let Some(t) = self.box_assume_init_target(src_ty, op.layout.ty)
+            && self.init_needs_tags(t)
+        {
+            let Some((bytes, _)) = self.mem_claim_bytes(bx, t, op.val) else { return op };
+            let flags = CK_TRANSMUTE | CF_UNTRUSTED | CF_CHECK_ONLY | CF_INIT;
+            let val = self.mem_claim_val(bx, op.val, bytes, flags);
+            return OperandRef { val, layout: op.layout, move_annotation: None };
+        }
         let src_ok = match *src_ty.kind() {
             ty::RawPtr(..) => true,
             ty::Adt(adt, _) => {
@@ -495,14 +522,103 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         val: OperandValue<Bx::Value>,
         len: Bx::Value,
         scope: mir::SourceScope,
+        pointee: Ty<'tcx>,
     ) -> OperandValue<Bx::Value> {
         if !self.mem_claims() {
             return val;
         }
         let kind = if matches!(val, OperandValue::Pair(..)) { CK_SLICE } else { CK_REF };
         let verified = self.cheri_verified_producer(scope);
-        let flags = kind | CF_UNTRUSTED | if verified { CF_VERIFIED } else { 0 };
+        // [LLM-generated] Init ABI i0.1 4: the contract claim inside `ptr::read` (and so
+        // `MaybeUninit::assume_init_read`, which reads through it) claims `*src` initialised.
+        let init = self.in_diagnostic_scope(scope, "ptr_read") && self.init_needs_tags(pointee);
+        let flags = kind
+            | CF_UNTRUSTED
+            | if verified { CF_VERIFIED } else { 0 }
+            | if init { CF_INIT } else { 0 };
         self.mem_claim_val(bx, val, len, flags)
+    }
+
+    /// [LLM-generated] Init ABI i0.1 3.3: does a value of `ty` hold a capability that must be
+    /// tagged when it is initialised (a reference, `Box`, `NonNull` or fn pointer, directly or
+    /// in a struct, tuple, array or slice element)? Raw pointers, unions and enums (`Option<Box<T>>`
+    /// may be null) do not count.
+    pub(crate) fn init_needs_tags(&self, ty: Ty<'tcx>) -> bool {
+        self.init_needs_tags_at(ty, 0)
+    }
+
+    fn init_needs_tags_at(&self, ty: Ty<'tcx>, depth: u32) -> bool {
+        let tcx = self.cx.tcx();
+        if depth > 8 {
+            return false;
+        }
+        match *ty.kind() {
+            ty::Ref(..) | ty::FnPtr(..) => true,
+            ty::Array(e, _) | ty::Slice(e) => self.init_needs_tags_at(e, depth + 1),
+            ty::Tuple(ts) => ts.iter().any(|t| self.init_needs_tags_at(t, depth + 1)),
+            ty::Adt(adt, args) => {
+                if adt.is_box()
+                    || tcx.is_lang_item(adt.did(), rustc_hir::attrs::lang_items::LangItem::NonNull)
+                {
+                    return true;
+                }
+                if !adt.is_struct() {
+                    return false;
+                }
+                adt.non_enum_variant().fields.iter().any(|f| {
+                    let fty = tcx.normalize_erasing_regions(
+                        ty::TypingEnv::fully_monomorphized(),
+                        f.ty(tcx, args),
+                    );
+                    self.init_needs_tags_at(fty, depth + 1)
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// `Some(T)` if `src` points to a `MaybeUninit<T>` (`Box<MaybeUninit<T>, A>`,
+    /// `NonNull<MaybeUninit<T>>` or `*const/*mut MaybeUninit<T>`: MIR may have reduced the
+    /// `Box::<MaybeUninit<T>>::assume_init` transmute to its pointer field) and `dst` is
+    /// `Box<T, A>`.
+    fn box_assume_init_target(&self, src: Ty<'tcx>, dst: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        use rustc_hir::attrs::lang_items::LangItem;
+        let tcx = self.cx.tcx();
+        let ty::Adt(da, dargs) = dst.kind() else { return None };
+        if !da.is_box() {
+            return None;
+        }
+        let src_pointee = match *src.kind() {
+            ty::RawPtr(p, _) => p,
+            ty::Adt(a, args) if a.is_box() || tcx.is_lang_item(a.did(), LangItem::NonNull) => {
+                args.type_at(0)
+            }
+            _ => return None,
+        };
+        let ty::Adt(mu, muargs) = src_pointee.kind() else { return None };
+        if !tcx.is_lang_item(mu.did(), LangItem::MaybeUninit) {
+            return None;
+        }
+        let t = muargs.type_at(0);
+        (t == dargs.type_at(0)).then_some(t)
+    }
+
+    /// Whether `scope` is (transitively) inside an inlined instance of the diagnostic item
+    /// `name`, or this function is that item.
+    fn in_diagnostic_scope(&self, scope: mir::SourceScope, name: &str) -> bool {
+        let tcx = self.cx.tcx();
+        let is = |d| tcx.get_diagnostic_name(d).is_some_and(|n| n.as_str() == name);
+        let mut cur = Some(scope);
+        while let Some(sc) = cur {
+            let data = &self.mir.source_scopes[sc];
+            if let Some((inst, _)) = data.inlined
+                && is(inst.def_id())
+            {
+                return true;
+            }
+            cur = data.inlined_parent_scope;
+        }
+        is(self.instance.def_id())
     }
 
     /// The `"mem.check"` marker for the `Assert(BoundsCheck)` terminating `bb`, emitted
