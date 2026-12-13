@@ -110,6 +110,22 @@ fn get_attrs<'ll>(
         };
         attrs.push(llvm::CreateAttrStringValue(cx.llcx, "mem.own", v));
     }
+    // [LLM-generated] RC-71 (unified ABI u0.2 3.1 P5): LLVM `noalias` is a premise for
+    // no proved fact in our passes, so the exclusivity Rust guarantees is restated in
+    // our vocabulary. `noalias` without `readonly` and outside a Box is `&mut T`, a
+    // moved-in argument copy or the return slot: exclusive for the call.
+    if regular.contains(ArgAttribute::NoAlias)
+        && !regular.contains(ArgAttribute::ReadOnly)
+        && !regular.contains(ArgAttribute::BoxFamily)
+        && !assumed
+        && !matches!(place, AttributePlace::ReturnValue)
+    {
+        attrs.push(llvm::CreateAttrStringValue(
+            cx.llcx,
+            "mem.own",
+            "k=borrow,mut,st=proved,org=type",
+        ));
+    }
     // RC-63 (spatial ABI s0.3 decision 1): `valid_cstr` is an assumed "mem.span" with a
     // NUL-terminated extent (was "mem.cstr").
     if regular.contains(ArgAttribute::CStr) {
