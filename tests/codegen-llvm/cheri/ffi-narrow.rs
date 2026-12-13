@@ -99,9 +99,10 @@ pub fn retain_attr(b: &u64) {
     stash_retain(b as *const u64);
 }
 
-// Automatic retain at Box::into_raw.
+// Automatic retain at Box::into_raw. [LLM-generated] ABI u0.2 5.5: it names its
+// family (`Box::into_raw` exists only for `Box<T, Global>`).
 // on-LABEL: @retain_into_raw(
-// on: call {{.*}}@stash({{.*}}"mem.own"="k=retain,st=proved,org=type"{{.*}})
+// on: call {{.*}}@stash({{.*}}"mem.own"="k=retain,fam=__rust_alloc,st=proved,org=type"{{.*}})
 // on-NOT: "mem.own"="k=borrow
 // off-LABEL: @retain_into_raw(
 // off-NOT: "mem.own"="k=retain

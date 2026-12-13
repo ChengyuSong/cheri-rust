@@ -3511,12 +3511,17 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                     };
                     // A `valid_box` contract on the same raw pointer also carries the
                     // allocator family ("mem.own" is one attribute per argument).
+                    // [LLM-generated] ABI u0.2 5.5: an ownership entry at a call site names
+                    // its family. A pointer from `into_raw` came from the Global allocator
+                    // (`Box::into_raw` exists only for `Box<T>`, i.e. `Box<T, Global>`), so
+                    // it says fam=__rust_alloc and the link check / LLVM family check can
+                    // compare it with the callee's consume (e.g. a C callee that frees it).
                     let family = match &arg.mode {
                         PassMode::Direct(a) | PassMode::Pair(a, _) => {
                             a.regular.contains(ArgAttribute::BoxFamily)
                         }
                         _ => false,
-                    };
+                    } || (from_into_raw && !override_borrow && !override_retain);
                     bx.mem_pending_param_attr(
                         llvm_i + off,
                         "mem.own",
