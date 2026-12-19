@@ -209,6 +209,61 @@ pub struct ArgAttributes {
     /// CHERI M3.2 (local prototype, LLM-generated): slice-extent facts, packed so that
     /// `ArgAttributes` does not grow.
     pub cheri: CheriFacts,
+    /// [LLM-generated] Temporal ABI (t0.4 3.1) ownership role from Rust types and
+    /// signature lifetimes, emitted as `"mem.own"` independently of opt-level.
+    pub cheri_own: CheriOwn,
+}
+
+/// [LLM-generated] Temporal ABI (t0.4 3.1) ownership role on a parameter or return
+/// derived from Rust's types and signature lifetimes. Packed in a `u8` so
+/// `ArgAttributes` does not grow.
+#[derive(Copy, Clone, Default, PartialEq, Eq, Hash, Debug, StableHash)]
+pub struct CheriOwn(u8);
+
+impl CheriOwn {
+    pub const NONE: Self = Self(0);
+    /// Shared borrow parameter (`&T`, `Option<&T>`, `&[T]`, `&str`, ...):
+    /// `"mem.own"="k=borrow,st=proved,org=type"`.
+    pub const BORROW: Self = Self(1);
+    /// Exclusive borrow parameter (`&mut T`, `Option<&mut T>`, `&mut [T]`, ...):
+    /// `"mem.own"="k=borrow,mut,st=proved,org=type"`.
+    pub const BORROW_MUT: Self = Self(2);
+    /// Returned `'static` reference:
+    /// `"mem.own"="k=borrowed[,at=@0],st=proved,org=type"`.
+    pub const BORROWED_STATIC: Self = Self(3);
+    /// `Box::into_raw` return: `"mem.own"="k=own,fam=__rust_alloc,once,st=proved,org=type"`.
+    pub const OWN_ONCE: Self = Self(4);
+    /// `Box::from_raw` raw-pointer parameter:
+    /// `"mem.own"="k=consume,fam=__rust_alloc,once,st=assumed,org=src"`.
+    pub const CONSUME_ONCE_ASSUMED: Self = Self(5);
+    const BORROWED_FROM_BASE: u8 = 6;
+
+    /// Returned reference borrowing from Rust parameter `arg_idx`:
+    /// `"mem.own"="k=borrowed,from=a<llidx>[,at=@0],st=proved,org=type"`.
+    pub fn borrowed_from(arg_idx: u32) -> Self {
+        match u8::try_from(arg_idx).ok().and_then(|i| i.checked_add(Self::BORROWED_FROM_BASE)) {
+            Some(v) => Self(v),
+            None => Self::NONE,
+        }
+    }
+    pub fn is_borrow(self) -> bool {
+        self == Self::BORROW
+    }
+    pub fn is_borrow_mut(self) -> bool {
+        self == Self::BORROW_MUT
+    }
+    pub fn is_borrowed_static(self) -> bool {
+        self == Self::BORROWED_STATIC
+    }
+    pub fn is_own_once(self) -> bool {
+        self == Self::OWN_ONCE
+    }
+    pub fn is_consume_once_assumed(self) -> bool {
+        self == Self::CONSUME_ONCE_ASSUMED
+    }
+    pub fn borrowed_from_arg(self) -> Option<u32> {
+        self.0.checked_sub(Self::BORROWED_FROM_BASE).map(u32::from)
+    }
 }
 
 /// CHERI M3.2: where the length of a `"mem.span"` (RC-63; was `"mem.range"`) comes from.
@@ -268,6 +323,7 @@ impl ArgAttributes {
             pointee_size: Size::ZERO,
             pointee_align: None,
             cheri: CheriFacts::default(),
+            cheri_own: CheriOwn::NONE,
         }
     }
 
@@ -318,6 +374,7 @@ impl From<ArgAttribute> for ArgAttributes {
             pointee_size: Size::ZERO,
             pointee_align: None,
             cheri: CheriFacts::default(),
+            cheri_own: CheriOwn::NONE,
         }
     }
 }

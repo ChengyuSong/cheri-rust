@@ -15,7 +15,8 @@ use rustc_span::def_id::DefId;
 use rustc_hir::def::DefKind;
 use rustc_span::{DUMMY_SP, bug, sym};
 use rustc_target::callconv::{
-    AbiMap, ArgAbi, ArgAttribute, ArgAttributes, CheriFacts, FnAbi, IndirectMode, PassMode,
+    AbiMap, ArgAbi, ArgAttribute, ArgAttributes, CheriFacts, CheriOwn, FnAbi, IndirectMode,
+    PassMode,
 };
 use tracing::debug;
 
@@ -444,6 +445,16 @@ fn arg_attrs_for_rust_scalar<'tcx>(
             {
                 attrs.set(ArgAttribute::BoxFamily);
             }
+            // [LLM-generated] Temporal ABI (t0.4 3.1): shared and exclusive borrow
+            // roles come directly from Rust's `&T` / `&mut T` types so they are
+            // emitted at O0 as well as O1+ (independent of LLVM `noalias`/`readonly`).
+            if tcx.sess.target.is_like_cheri && !is_return {
+                match kind {
+                    PointerKind::SharedRef { .. } => attrs.cheri_own = CheriOwn::BORROW,
+                    PointerKind::MutableRef { .. } => attrs.cheri_own = CheriOwn::BORROW_MUT,
+                    PointerKind::Box { .. } => {}
+                }
+            }
         }
     }
 
@@ -862,6 +873,66 @@ fn cheri_contract_facts<'tcx>(
             attrs,
             if n_out == 0 { ArgAttribute::CapturesAddress } else { ArgAttribute::CapturesRetBorrow },
         );
+    }
+    // 1b. [LLM-generated] Temporal ABI (t0.4 3.1): returned references carry
+    //     `k=borrowed,from=aN` when the return region matches a single input
+    //     reference parameter (or `k=borrowed` without `from=` for `'static`).
+    if let Some(r_out) = cheri_top_ref_region(tcx, usig.output()) {
+        let ret_own = if matches!(r_out.kind(), ty::ReStatic) {
+            Some(CheriOwn::BORROWED_STATIC)
+        } else if matches!(r_out.kind(), ty::ReBound(..)) {
+            let mut src: Option<usize> = None;
+            let mut ambiguous = false;
+            for (i, &ty) in usig.inputs().iter().enumerate() {
+                let cnt = cheri_count_region(ty, r_out);
+                if cnt == 0 {
+                    continue;
+                }
+                if cnt == 1
+                    && src.is_none()
+                    && cheri_top_ref_region(tcx, ty) == Some(r_out)
+                    && cheri_ptr_attrs(&mut fn_abi.args[i]).is_some()
+                {
+                    src = Some(i);
+                } else {
+                    ambiguous = true;
+                    break;
+                }
+            }
+            if !ambiguous { src.map(|i| CheriOwn::borrowed_from(i as u32)) } else { None }
+        } else {
+            None
+        };
+        if let Some(own) = ret_own
+            && let Some(ret_attrs) = cheri_ptr_attrs(&mut fn_abi.ret)
+        {
+            ret_attrs.cheri_own = own;
+        }
+    }
+    // 1c. [LLM-generated] Temporal ABI (t0.4 3.1, 9.2): `Box::into_raw` /
+    //     `Box::from_raw` carry the `once` ownership transfer fact on their raw
+    //     pointer return / parameter (Global allocator only).
+    if tcx.def_kind(def_id) == DefKind::AssocFn
+        && let Some(impl_id) = tcx.associated_item(def_id).impl_container(tcx)
+        && tcx.type_of(impl_id).instantiate_identity().skip_norm_wip().is_box()
+    {
+        match tcx.item_name(def_id).as_str() {
+            "into_raw" | "into_raw_with_allocator" => {
+                if fn_abi.args.first().is_some_and(|a| a.layout.ty.is_box_global(tcx))
+                    && let Some(ret_attrs) = cheri_ptr_attrs(&mut fn_abi.ret)
+                {
+                    ret_attrs.cheri_own = CheriOwn::OWN_ONCE;
+                }
+            }
+            "from_raw" | "from_raw_in" => {
+                if fn_abi.ret.layout.ty.is_box_global(tcx)
+                    && let Some(arg0_attrs) = fn_abi.args.first_mut().and_then(cheri_ptr_attrs)
+                {
+                    arg0_attrs.cheri_own = CheriOwn::CONSUME_ONCE_ASSUMED;
+                }
+            }
+            _ => {}
+        }
     }
     // 2. Typed signatures: a `&[T]` / `&str` passed as (ptr, len) carries its extent.
     for arg in fn_abi.args.iter_mut() {
