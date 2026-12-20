@@ -622,7 +622,13 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                     Some(a) if a.bytes() > 1 => format!(",al={}", a.bytes()),
                     _ => String::new(),
                 };
-                let v = format!("n=a{li},esz={},acc={acc}{nn}{al},{status}", size.bytes());
+                // RC-83: only a proved (safe Rust slice or str) slice span carries init=.
+                let init = if matches!(len, CheriRangeLen::PairNext) {
+                    cheri_span_init_slice(cx, ty)
+                } else {
+                    String::new()
+                };
+                let v = format!("n=a{li},esz={},acc={acc}{nn}{al}{init},{status}", size.bytes());
                 attributes::apply_to_llfn(
                     llfn,
                     place,
@@ -2012,7 +2018,8 @@ fn cheri_fixed_span<'ll, 'tcx>(
         a if a > 1 => format!(",al={a}"),
         _ => String::new(),
     };
-    Some(format!("n=c{count},esz={esz},acc={acc}{null}{al},st=proved,org=type"))
+    let init = cheri_span_init_fixed(cx, pl);
+    Some(format!("n=c{count},esz={esz},acc={acc}{null}{al}{init},st=proved,org=type"))
 }
 
 /// `"mem.fields"` for a `Vec<T, Global>` or `String` layout (`len` and `cap` spans).
@@ -2213,6 +2220,72 @@ fn cheri_merge_ranges(ranges: &mut Vec<(u64, u64)>) {
         }
     }
     *ranges = merged;
+}
+
+// ---------------------------------------------------------------------------
+// [LLM-generated] RC-83 (initialization ABI u0.2 6.3): the init= key of a
+// proved "mem.span", derived from the pointee's TyAndLayout with the same
+// initialized-byte walker as "mem.inits". Rules:
+// - fixed-size span (n=cN: &T, &mut T, &[T; N], Box<T>, Option<&T>):
+//   the ranges cover [0, size) -> ,init=all; some but not all bytes are
+//   initialized (padding, multi-variant enum payload, unions) ->
+//   ,init=<lo>:<hi>[+...] naming the initialized bytes; none -> no init=.
+// - slice span (n=aK: &[T], &mut [T], &str, &mut str): ,init=all only if the
+//   element type is fully initialized; otherwise no init= (one range list
+//   cannot name the repeated per-element gaps of a slice).
+// init= goes after al= and before st=, as printSpan writes it.
+// ---------------------------------------------------------------------------
+
+/// Initialized byte ranges of layout, merged and sorted.
+fn cheri_init_ranges_of<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+) -> Vec<(u64, u64)> {
+    let mut ranges = Vec::new();
+    cheri_collect_init_ranges(cx, layout, 0, 0, &mut ranges);
+    cheri_merge_ranges(&mut ranges);
+    ranges
+}
+
+/// Whether every byte of layout is initialized by its type.
+fn cheri_fully_initialized<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+) -> bool {
+    layout.is_sized() && cheri_init_ranges_of(cx, layout) == [(0, layout.size.bytes())]
+}
+
+/// The init= key for a fixed-size span whose pointee has layout, or "".
+fn cheri_span_init_fixed<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+) -> String {
+    if !layout.is_sized() || layout.is_zst() {
+        return String::new();
+    }
+    let ranges = cheri_init_ranges_of(cx, layout);
+    if ranges.is_empty() {
+        return String::new();
+    }
+    if ranges == [(0, layout.size.bytes())] {
+        return ",init=all".to_string();
+    }
+    let r = ranges.iter().map(|(lo, hi)| format!("{lo}:{hi}")).collect::<Vec<_>>().join("+");
+    format!(",init={r}")
+}
+
+/// ,init=all for a slice span whose element type is fully initialized, or "".
+fn cheri_span_init_slice<'tcx>(cx: &CodegenCx<'_, 'tcx>, ty: Ty<'tcx>) -> String {
+    let elem = match *ty.kind() {
+        ty::Ref(_, p, _) => match *p.kind() {
+            ty::Slice(e) => e,
+            ty::Str => cx.tcx.types.u8,
+            _ => return String::new(),
+        },
+        _ => return String::new(),
+    };
+    let el = cx.layout_of(elem);
+    if !el.is_zst() && cheri_fully_initialized(cx, el) { ",init=all".to_string() } else { String::new() }
 }
 
 /// `"mem.inits"="r=lo:hi[+lo:hi...],st=proved,org=type"` for a value layout (e.g. `sret`).
