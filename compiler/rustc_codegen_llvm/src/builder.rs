@@ -526,6 +526,9 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         };
         if let Some(fn_abi) = fn_abi {
             fn_abi.apply_attrs_callsite(self, invoke);
+            if let Some(inst) = instance {
+                crate::abi::cheri_apply_claim_sites(self.cx, fn_abi, invoke, inst, self.llfn());
+            }
         }
         self.apply_pending_param_attrs(invoke);
         if let Some(loans) = mem_last_use {
@@ -887,6 +890,11 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
             llvm::LLVMValueAsMetadata(self.cx.const_uint_big(llty, range.end.wrapping_add(1))),
         ];
         self.set_metadata_node(load, llvm::MD_range, &md);
+        // [LLM-generated] RC-71 (unified ABI u0.2 3.1 P5): `!mem.valid !{}` marks this
+        // `!range` as a Rust validity guarantee; a bare `!range` (clang `_Bool`) is a
+        // front-end assertion our passes do not take as a premise.
+        let k = self.cx.get_md_kind_id("mem.valid");
+        self.cx.set_metadata_node(load, k, &[]);
     }
 
     fn nonnull_metadata(&mut self, load: &'ll Value) {
@@ -1052,7 +1060,7 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
             MemMoveAction::Retire(fact) => erase_move_fact(fact),
             MemMoveAction::Place { slot, fact } => {
                 erase_move_fact(fact);
-                self.mem_fact("mem.move", &[slot]);
+                self.mem_fact("mem.move", &[slot, self.cx.const_u64(MEM_FACT_PROVED_TYPE)]);
                 let inst = unsafe {
                     llvm::LLVMGetLastInstruction(llvm::LLVMGetInsertBlock(self.llbuilder))
                 };
@@ -1107,8 +1115,8 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         self.cx.mem_call_frames.borrow_mut().clear();
     }
 
-    fn mem_pending_param_attr(&mut self, index: u32, name: &'static str) {
-        self.cx.mem_pending_param_attrs.borrow_mut().push((index, name));
+    fn mem_pending_param_attr(&mut self, index: u32, name: &'static str, value: &'static str) {
+        self.cx.mem_pending_param_attrs.borrow_mut().push((index, name, value));
     }
 
     fn mem_fact(&mut self, tag: &'static str, ops: &[&'ll Value]) {
@@ -1193,6 +1201,7 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         let md: Vec<_> =
             loans.iter().map(|&l| llvm::LLVMValueAsMetadata(self.cx.const_u64(l))).collect();
         self.cx.set_metadata_node(inst, k, &md);
+        self.mem_status_md(inst);
     }
 
     fn mem_loan_slot_since(&mut self, mark: Option<&'ll Value>, loans: &[u64]) -> u32 {
@@ -1220,6 +1229,7 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
                     && self.cx.type_kind(self.cx.val_ty(v)) == TypeKind::Pointer
                 {
                     self.cx.set_metadata_node(i, k, &md);
+                    self.mem_status_md(i);
                     n += 1;
                 }
                 cur = llvm::LLVMGetNextInstruction(i);
@@ -2008,6 +2018,9 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
 
         if let Some(fn_abi) = fn_abi {
             fn_abi.apply_attrs_callsite(self, call);
+            if let Some(inst) = callee_instance {
+                crate::abi::cheri_apply_claim_sites(self.cx, fn_abi, call, inst, self.llfn());
+            }
         }
         self.apply_pending_param_attrs(call);
         if let Some(loans) = mem_last_use {
@@ -2074,10 +2087,18 @@ impl<'ll> StaticBuilderMethods for Builder<'_, 'll, '_> {
 
 impl<'a, 'll, 'tcx> Builder<'a, 'll, 'tcx> {
 
+    /// [LLM-generated] RC-63: `!mem.status !{i64 info}` next to `!mem.last_use` /
+    /// `!mem.loan`: borrowck loans and their ends are proved facts of the Rust types.
+    fn mem_status_md(&self, inst: &'ll Value) {
+        let k = self.cx.get_md_kind_id("mem.status");
+        let v = llvm::LLVMValueAsMetadata(self.cx.const_u64(MEM_FACT_PROVED_TYPE));
+        self.cx.set_metadata_node(inst, k, &[v]);
+    }
+
     fn apply_pending_param_attrs(&mut self, callsite: &'ll Value) {
         let pending = std::mem::take(&mut *self.cx.mem_pending_param_attrs.borrow_mut());
-        for (index, name) in pending {
-            let attr = llvm::CreateAttrString(self.llcx, name);
+        for (index, name, value) in pending {
+            let attr = llvm::CreateAttrStringValue(self.llcx, name, value);
             crate::attributes::apply_to_callsite(
                 callsite,
                 llvm::AttributePlace::Argument(index),
@@ -2730,6 +2751,11 @@ enum MemMoveAction<'ll> {
 /// Bitcasts and addrspacecasts of one alloca compare equal. A copy through a
 /// cast is still the same slot; treating the cast as a different pointer emits
 /// `mem.move` before the real `memcpy`.
+/// [LLM-generated] RC-63: info word of a fact rustc proves from the Rust types: status
+/// proved (bits 24..25 = 1), origin `type` (bits 10..12 = 4). Same layout as LLVM's
+/// `memannot::FactInfoBits`.
+pub(crate) const MEM_FACT_PROVED_TYPE: u64 = (1 << 24) | (4 << 10);
+
 fn mem_move_same(a: &llvm::Value, b: &llvm::Value) -> bool {
     std::ptr::eq(mem_move_peel(a), mem_move_peel(b))
 }

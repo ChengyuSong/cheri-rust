@@ -174,7 +174,7 @@ pub(crate) struct FullCx<'ll, 'tcx> {
     /// M5r: `!mem.last_use` loan ids for the next `call`/`invoke` built in this CGU.
     pub mem_pending_last_use: RefCell<Option<Vec<u64>>>,
     /// M7.1d B3a: string parameter attributes for the next `call`/`invoke`.
-    pub mem_pending_param_attrs: RefCell<Vec<(u32, &'static str)>>,
+    pub mem_pending_param_attrs: RefCell<Vec<(u32, &'static str, &'static str)>>,
     /// M7.1a: owner slots moved from. The fact, if any, is kept after the last
     /// full read of the slot. A partial or unknown read retires the slot with
     /// no fact: a fact that would precede a later read is worse than a miss.

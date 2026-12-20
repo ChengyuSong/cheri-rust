@@ -22,7 +22,7 @@
 #![no_std]
 
 // CHECK-LABEL: @idx(
-// CHECK-SAME: "mem.alloc_inbounds" "mem.range"="1:1" %s.0
+// CHECK-SAME: "mem.alloc_inbounds" "mem.span"="n=a1,esz=1,acc=r,nn,st=proved,org=type" %s.0
 #[no_mangle]
 pub fn idx(s: &[u8], i: usize) -> u8 {
     // emit: icmp

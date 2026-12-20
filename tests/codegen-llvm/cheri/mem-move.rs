@@ -1,5 +1,6 @@
 // M7.1a [LLM-generated]: a move of Box or Vec out of a local memory place emits
-// `call addrspace(200) void @llvm.mem.fact() [ "mem.move"(ptr addrspace(200) <slot>) ]`.
+// `call addrspace(200) void @llvm.mem.fact() [ "mem.move"(ptr addrspace(200) <slot>, i64 info) ]`
+// (RC-63: info 16781312 = status proved, origin type).
 // The pointer is the source slot (alloca, or alloca plus a constant field offset).
 // A scalar owner is loaded first, so the fact follows that load.
 // A memory owner emits the fact from the memcpy that reads the slot into a
@@ -49,7 +50,7 @@ pub fn touch_slot(slot: &mut Option<Box<u64>>) {
 // on-LABEL: @move_box(
 // on: call {{.*}}@touch_box(
 // on: [[B:%.*]] = load ptr addrspace(200), ptr addrspace(200) [[SLOT:%[0-9A-Za-z._]+]],
-// on-NEXT: call addrspace(200) void @llvm.mem.fact() [ "mem.move"(ptr addrspace(200) [[SLOT]]) ]
+// on-NEXT: call addrspace(200) void @llvm.mem.fact() [ "mem.move"(ptr addrspace(200) [[SLOT]], i64 16781312) ]
 // on: call {{.*}}@eat_box({{.*}}[[B]])
 // off-LABEL: @move_box(
 // off-NOT: mem.move
@@ -67,7 +68,7 @@ pub fn move_box() {
 // put the fact after the call (the call is what reads the slot).
 // on-LABEL: @move_vec(
 // on: call addrspace(200) void @llvm.memcpy{{.*}}[[V:%[0-9A-Za-z._]+]], i64 48,
-// on-NEXT: call addrspace(200) void @llvm.mem.fact() [ "mem.move"(ptr addrspace(200) [[V]]) ]
+// on-NEXT: call addrspace(200) void @llvm.mem.fact() [ "mem.move"(ptr addrspace(200) [[V]], i64 16781312) ]
 // on: call {{.*}}@eat_vec(
 // off-LABEL: @move_vec(
 // off-NOT: mem.move
@@ -127,7 +128,7 @@ pub fn copy_raw(p: *const u64) -> *const u64 {
 // source gets the next fact. Do not reject the earlier fact.
 // on-LABEL: @move_repeat(
 // on: @llvm.memcpy{{.*}}[[ARG:%[0-9A-Za-z._]+]],{{.*}}[[SRC:%[0-9A-Za-z._]+]], i64 48,
-// on-NEXT: call addrspace(200) void @llvm.mem.fact() [ "mem.move"(ptr addrspace(200) [[SRC]]) ]
+// on-NEXT: call addrspace(200) void @llvm.mem.fact() [ "mem.move"(ptr addrspace(200) [[SRC]], i64 16781312) ]
 // on: call {{.*}}@eat_vec({{.*}}[[ARG]]
 // off-LABEL: @move_repeat(
 // off-NOT: mem.move

@@ -164,15 +164,22 @@ mod attr_impl {
             /// Emitted as the target-neutral LLVM string attribute `"mem.alloc_inbounds"`.
             const AllocInbounds = 1 << 10;
             /// CHERI M3.2 (local prototype, LLM-generated): a `Box<T>` from the `Global`
-            /// allocator. Emitted as `"alloc-family"="__rust_alloc"` on the parameter / return
-            /// (ABI v0.3 2.14; was `"mem.box_family"="__rust_alloc"`).
+            /// allocator. Emitted as `"mem.own"="k=consume,fam=__rust_alloc,..."` on the
+            /// parameter and `"mem.own"="k=own,fam=__rust_alloc,..."` on the return (RC-63,
+            /// temporal ABI t0.2 3.1; was `"alloc-family"`, before that `"mem.box_family"`).
             const BoxFamily = 1 << 11;
-            /// CHERI M3.2: `valid_cstr`. Emitted as `"mem.cstr"`.
+            /// CHERI M3.2: `valid_cstr`. Emitted as `"mem.span"="n=z,..."` (RC-63; was
+            /// `"mem.cstr"`).
             const CStr = 1 << 12;
             /// CHERI M3.2: a borrow whose lifetime is tied to the return value: only the
             /// address may escape otherwise. Emitted as `captures(address, ret: address,
             /// provenance)`; takes precedence over the other `Captures*` levels.
             const CapturesRetBorrow = 1 << 13;
+            /// CHERI RC-63 (LLM-generated): the CHERI facts of this argument (`BoxFamily`,
+            /// `CStr`, a `range_arg` span) come from a source contract (`#[mem_contract]`,
+            /// `core::contracts::requires`), so they are emitted with `st=assumed,org=src`;
+            /// without it they come from the Rust type (`st=proved,org=type`).
+            const CheriAssumed = 1 << 14;
         }
     }
     rustc_data_structures::external_bitflags_debug! { ArgAttribute }
@@ -202,9 +209,64 @@ pub struct ArgAttributes {
     /// CHERI M3.2 (local prototype, LLM-generated): slice-extent facts, packed so that
     /// `ArgAttributes` does not grow.
     pub cheri: CheriFacts,
+    /// [LLM-generated] Temporal ABI (t0.4 3.1) ownership role from Rust types and
+    /// signature lifetimes, emitted as `"mem.own"` independently of opt-level.
+    pub cheri_own: CheriOwn,
 }
 
-/// CHERI M3.2: where the length of a `"mem.range"` comes from.
+/// [LLM-generated] Temporal ABI (t0.4 3.1) ownership role on a parameter or return
+/// derived from Rust's types and signature lifetimes. Packed in a `u8` so
+/// `ArgAttributes` does not grow.
+#[derive(Copy, Clone, Default, PartialEq, Eq, Hash, Debug, StableHash)]
+pub struct CheriOwn(u8);
+
+impl CheriOwn {
+    pub const NONE: Self = Self(0);
+    /// Shared borrow parameter (`&T`, `Option<&T>`, `&[T]`, `&str`, ...):
+    /// `"mem.own"="k=borrow,st=proved,org=type"`.
+    pub const BORROW: Self = Self(1);
+    /// Exclusive borrow parameter (`&mut T`, `Option<&mut T>`, `&mut [T]`, ...):
+    /// `"mem.own"="k=borrow,mut,st=proved,org=type"`.
+    pub const BORROW_MUT: Self = Self(2);
+    /// Returned `'static` reference:
+    /// `"mem.own"="k=borrowed[,at=@0],st=proved,org=type"`.
+    pub const BORROWED_STATIC: Self = Self(3);
+    /// `Box::into_raw` return: `"mem.own"="k=own,fam=__rust_alloc,once,st=proved,org=type"`.
+    pub const OWN_ONCE: Self = Self(4);
+    /// `Box::from_raw` raw-pointer parameter:
+    /// `"mem.own"="k=consume,fam=__rust_alloc,once,st=assumed,org=src"`.
+    pub const CONSUME_ONCE_ASSUMED: Self = Self(5);
+    const BORROWED_FROM_BASE: u8 = 6;
+
+    /// Returned reference borrowing from Rust parameter `arg_idx`:
+    /// `"mem.own"="k=borrowed,from=a<llidx>[,at=@0],st=proved,org=type"`.
+    pub fn borrowed_from(arg_idx: u32) -> Self {
+        match u8::try_from(arg_idx).ok().and_then(|i| i.checked_add(Self::BORROWED_FROM_BASE)) {
+            Some(v) => Self(v),
+            None => Self::NONE,
+        }
+    }
+    pub fn is_borrow(self) -> bool {
+        self == Self::BORROW
+    }
+    pub fn is_borrow_mut(self) -> bool {
+        self == Self::BORROW_MUT
+    }
+    pub fn is_borrowed_static(self) -> bool {
+        self == Self::BORROWED_STATIC
+    }
+    pub fn is_own_once(self) -> bool {
+        self == Self::OWN_ONCE
+    }
+    pub fn is_consume_once_assumed(self) -> bool {
+        self == Self::CONSUME_ONCE_ASSUMED
+    }
+    pub fn borrowed_from_arg(self) -> Option<u32> {
+        self.0.checked_sub(Self::BORROWED_FROM_BASE).map(u32::from)
+    }
+}
+
+/// CHERI M3.2: where the length of a `"mem.span"` (RC-63; was `"mem.range"`) comes from.
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum CheriRangeLen {
     /// The second half of the same `PassMode::Pair` (a `&[T]` / `&str`).
@@ -214,9 +276,9 @@ pub enum CheriRangeLen {
 }
 
 /// CHERI M3.2: at most one of
-/// - `"mem.range"` on a pointer: valid for `len * elem` bytes, `len` being the second half of
-///   the same pair (element size stored) or another Rust argument (index stored; the element
-///   size is the pointee size, recomputed in codegen);
+/// - `"mem.span"` (RC-63; was `"mem.range"`) on a pointer: valid for `len * elem` bytes, `len`
+///   being the second half of the same pair (element size stored) or another Rust argument
+///   (index stored; the element size is the pointee size, recomputed in codegen);
 /// - a slice length of `elem`-byte elements on an integer (`len * elem <= isize::MAX`).
 ///
 /// Packed in a `u16` so that `ArgAttributes` does not grow: bits 14..16 kind (0 none,
@@ -261,6 +323,7 @@ impl ArgAttributes {
             pointee_size: Size::ZERO,
             pointee_align: None,
             cheri: CheriFacts::default(),
+            cheri_own: CheriOwn::NONE,
         }
     }
 
@@ -311,6 +374,7 @@ impl From<ArgAttribute> for ArgAttributes {
             pointee_size: Size::ZERO,
             pointee_align: None,
             cheri: CheriFacts::default(),
+            cheri_own: CheriOwn::NONE,
         }
     }
 }

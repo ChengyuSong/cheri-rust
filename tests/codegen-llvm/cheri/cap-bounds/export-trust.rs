@@ -33,7 +33,7 @@ pub fn take_cb() -> extern "C" fn(&[u64; 4]) -> u64 {
 
 // Rust ABI: trusted (callers are Rust), no entry narrow; skip removes the access narrow.
 // CHECK-LABEL: @rust_idx(
-// CHECK-SAME: "mem.alloc_inbounds" "mem.range"="1:8" %s.0
+// CHECK-SAME: "mem.alloc_inbounds" "mem.span"="n=a1,esz=8,acc=r,nn,al=8,st=proved,org=type" %s.0
 // off-NOT: llvm.cheri.cap.bounds.set
 // skip-NOT: llvm.cheri.cap.bounds.set
 // nofix-NOT: llvm.cheri.cap.bounds.set

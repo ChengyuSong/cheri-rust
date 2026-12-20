@@ -11,13 +11,13 @@ use rustc_codegen_ssa::mir::operand::{OperandRef, OperandValue};
 use rustc_codegen_ssa::mir::place::{PlaceRef, PlaceValue};
 use rustc_codegen_ssa::traits::*;
 use rustc_middle::ty;
-use rustc_middle::ty::Ty;
+use rustc_middle::ty::{Ty, TyCtxt};
 use rustc_middle::ty::layout::LayoutOf;
 use rustc_session::{Session, config};
 use rustc_span::bug;
 use rustc_target::callconv::{
-    ArgAbi, ArgAttribute, ArgAttributes, ArgExtension, CastTarget, CheriRangeLen, FnAbi, IndirectMode,
-    PassMode,
+    ArgAbi, ArgAttribute, ArgAttributes, ArgExtension, CastTarget, CheriRangeLen, FnAbi,
+    IndirectMode, PassMode,
 };
 use rustc_target::spec::{Arch, SanitizerSet};
 use smallvec::SmallVec;
@@ -59,7 +59,11 @@ const CAPTURES_ATTRIBUTES: [(ArgAttribute, llvm::AttributeKind); 3] = [
     (ArgAttribute::CapturesReadOnly, llvm::AttributeKind::CapturesReadOnly),
 ];
 
-fn get_attrs<'ll>(this: &ArgAttributes, cx: &CodegenCx<'ll, '_>) -> SmallVec<[&'ll Attribute; 8]> {
+fn get_attrs<'ll>(
+    this: &ArgAttributes,
+    cx: &CodegenCx<'ll, '_>,
+    place: AttributePlace,
+) -> SmallVec<[&'ll Attribute; 8]> {
     let mut regular = this.regular;
 
     let mut attrs = SmallVec::new();
@@ -70,7 +74,15 @@ fn get_attrs<'ll>(this: &ArgAttributes, cx: &CodegenCx<'ll, '_>) -> SmallVec<[&'
             attrs.push(llattr.create_attr(cx.llcx));
         }
     }
-    if let Some(align) = this.pointee_align {
+    // [LLM-generated] RC-64 (spatial ABI s0.3 rule 4): a source contract is an assumed
+    // fact and may only add protection. Its nullness and alignment live in our own
+    // "mem.span"; no standard attribute LLVM would trust (align, nonnull,
+    // dereferenceable, noalias, readonly, noundef, nofree, captures) and no
+    // "mem.alloc_inbounds", which lets the late pass skip narrows.
+    let assumed = regular.contains(ArgAttribute::CheriAssumed);
+    if let Some(align) = this.pointee_align
+        && !assumed
+    {
         attrs.push(llvm::CreateAlignmentAttr(cx.llcx, align.bytes()));
     }
     match this.arg_ext {
@@ -80,23 +92,102 @@ fn get_attrs<'ll>(this: &ArgAttributes, cx: &CodegenCx<'ll, '_>) -> SmallVec<[&'
     }
 
     // CHERI M2 (local prototype): semantic fact for CheriSkipNarrow, emitted at every opt level.
-    if regular.contains(ArgAttribute::AllocInbounds) {
+    if regular.contains(ArgAttribute::AllocInbounds) && !assumed {
         attrs.push(llvm::CreateAttrString(cx.llcx, "mem.alloc_inbounds"));
     }
     // CHERI M3.2: `valid_box`'s allocator family.
-    // [LLM-generated] ABI v0.3 2.14: spelled with LLVM's standard family key on the
-    // parameter / return ("alloc-family", the value `#[rustc_deallocator]` puts on the
-    // dealloc shim); the late LLVM passes still read the old "mem.box_family" for one
-    // release.
+    // [LLM-generated] RC-63 (temporal ABI t0.2 3.1): an ownership fact, "mem.own", with
+    // the family of `#[rustc_deallocator]`'s shim: the callee consumes a Box parameter,
+    // the caller owns a Box return. Proved for a Rust `Box<T>`, assumed for a source
+    // contract. The late LLVM passes still read the old "alloc-family" / "mem.box_family"
+    // parameter spellings for one release.
     if regular.contains(ArgAttribute::BoxFamily) {
-        attrs.push(llvm::CreateAttrStringValue(cx.llcx, "alloc-family", "__rust_alloc"));
+        let v = match (matches!(place, AttributePlace::ReturnValue), assumed) {
+            (false, false) => "k=consume,fam=__rust_alloc,st=proved,org=type",
+            (false, true) => "k=consume,fam=__rust_alloc,st=assumed,org=src",
+            (true, false) => "k=own,fam=__rust_alloc,st=proved,org=type",
+            (true, true) => "k=own,fam=__rust_alloc,st=assumed,org=src",
+        };
+        attrs.push(llvm::CreateAttrStringValue(cx.llcx, "mem.own", v));
     }
+    // [LLM-generated] RC-71 (unified ABI u0.2 3.1 P5) + Temporal ABI t0.4 3.1:
+    // LLVM `noalias` is a premise for no proved fact in our passes, so Rust's
+    // borrow roles are emitted directly in our vocabulary at every opt level:
+    // `&mut T`, moved-in indirect argument copies and `sret` return slots get
+    // `k=borrow,mut`; `&T` shared references get `k=borrow`.
+    if !regular.contains(ArgAttribute::BoxFamily)
+        && !assumed
+        && !matches!(place, AttributePlace::ReturnValue)
+    {
+        let is_mut_borrow = this.cheri_own.is_borrow_mut()
+            || (regular.contains(ArgAttribute::NoAlias)
+                && !regular.contains(ArgAttribute::ReadOnly));
+        if is_mut_borrow {
+            attrs.push(llvm::CreateAttrStringValue(
+                cx.llcx,
+                "mem.own",
+                "k=borrow,mut,st=proved,org=type",
+            ));
+        } else if this.cheri_own.is_borrow() {
+            attrs.push(llvm::CreateAttrStringValue(
+                cx.llcx,
+                "mem.own",
+                "k=borrow,st=proved,org=type",
+            ));
+        }
+    }
+    if !regular.contains(ArgAttribute::BoxFamily)
+        && !matches!(place, AttributePlace::ReturnValue)
+        && this.cheri_own.is_consume_once_assumed()
+    {
+        attrs.push(llvm::CreateAttrStringValue(
+            cx.llcx,
+            "mem.own",
+            "k=consume,fam=__rust_alloc,once,st=assumed,org=src",
+        ));
+    }
+    if !regular.contains(ArgAttribute::BoxFamily)
+        && !assumed
+        && matches!(place, AttributePlace::ReturnValue)
+        && this.cheri_own.is_own_once()
+    {
+        attrs.push(llvm::CreateAttrStringValue(
+            cx.llcx,
+            "mem.own",
+            "k=own,fam=__rust_alloc,once,st=proved,org=type",
+        ));
+    }
+    // RC-63 (spatial ABI s0.3 decision 1): `valid_cstr` is an assumed "mem.span" with a
+    // NUL-terminated extent (was "mem.cstr").
     if regular.contains(ArgAttribute::CStr) {
-        attrs.push(llvm::CreateAttrString(cx.llcx, "mem.cstr"));
+        let v = if regular.contains(ArgAttribute::NonNull) {
+            "n=z,esz=1,acc=r,nn,st=assumed,org=src"
+        } else {
+            "n=z,esz=1,acc=r,st=assumed,org=src"
+        };
+        attrs.push(llvm::CreateAttrStringValue(cx.llcx, "mem.span", v));
+    }
+    // RC-64: a `valid_ref` / `valid_ref_mut` parameter contract is one element, as an
+    // assumed "mem.span" (was dereferenceable).
+    let deref = this.pointee_size.bytes();
+    if assumed && deref != 0 && !matches!(place, AttributePlace::ReturnValue) {
+        let acc = if regular.contains(ArgAttribute::ReadOnly) { "r" } else { "rw" };
+        let nn = if regular.contains(ArgAttribute::NonNull) { ",nn" } else { "" };
+        let al = match this.pointee_align {
+            Some(a) if a.bytes() > 1 => format!(",al={}", a.bytes()),
+            _ => String::new(),
+        };
+        let v = format!("n=c1,esz={deref},acc={acc}{nn}{al},st=assumed,org=src");
+        attrs.push(llvm::CreateAttrStringValue(cx.llcx, "mem.span", &v));
     }
     // Only apply remaining attributes when optimizing
-    if cx.sess().opts.optimize != config::OptLevel::No {
-        let deref = this.pointee_size.bytes();
+    if cx.sess().opts.optimize != config::OptLevel::No && assumed {
+        // A raw pointer or integer argument is `noundef` by Rust's validity rules,
+        // whatever the contract says; nothing else is emitted for it.
+        if regular.contains(ArgAttribute::NoUndef) {
+            attrs.push(llvm::AttributeKind::NoUndef.create_attr(cx.llcx));
+        }
+    } else if cx.sess().opts.optimize != config::OptLevel::No {
         // dereferenceable in LLVM currently implies nofree, so only emit dereferenceable if nofree
         // is also set.
         if deref != 0 && regular.contains(ArgAttribute::NoFree) {
@@ -136,7 +227,7 @@ fn get_attrs<'ll>(this: &ArgAttributes, cx: &CodegenCx<'ll, '_>) -> SmallVec<[&'
 
 impl ArgAttributesExt for ArgAttributes {
     fn apply_attrs_to_llfn(&self, idx: AttributePlace, cx: &CodegenCx<'_, '_>, llfn: &Value) {
-        let attrs = get_attrs(self, cx);
+        let attrs = get_attrs(self, cx, idx);
         attributes::apply_to_llfn(llfn, idx, &attrs);
     }
 
@@ -146,7 +237,7 @@ impl ArgAttributesExt for ArgAttributes {
         cx: &CodegenCx<'_, '_>,
         callsite: &Value,
     ) {
-        let attrs = get_attrs(self, cx);
+        let attrs = get_attrs(self, cx, idx);
         attributes::apply_to_callsite(callsite, idx, &attrs);
     }
 }
@@ -500,8 +591,11 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
         }
         attributes::apply_to_llfn(llfn, llvm::AttributePlace::Function, &{ func_attrs });
 
-        // CHERI M3.2: LLVM index of each Rust argument's first part, for `"mem.range"`.
+        // CHERI M3.2: LLVM index of each Rust argument's first part, for `"mem.span"`.
         let llidx = cheri_llvm_arg_starts(self);
+        // [LLM-generated] RC-63 (spatial ABI s0.3 decision 1): the extent is a "mem.span"
+        // (was "mem.range"="<len>:<esz>"): proved for a Rust `&[T]` / `&str` (its length is
+        // the pair's second half), assumed for a raw `(ptr, len)` source contract.
         let cheri_range = |attrs: &ArgAttributes,
                            place: AttributePlace,
                            pair_next: Option<u32>,
@@ -512,16 +606,33 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
             else {
                 return;
             };
-            let len_idx = match len {
-                CheriRangeLen::PairNext => pair_next,
-                CheriRangeLen::Arg(a) => llidx.get(a as usize).copied().flatten(),
+            let (len_idx, status) = match len {
+                CheriRangeLen::PairNext => (pair_next, "st=proved,org=type"),
+                CheriRangeLen::Arg(a) => {
+                    (llidx.get(a as usize).copied().flatten(), "st=assumed,org=src")
+                }
             };
             if let Some(li) = len_idx {
-                let v = format!("{li}:{}", size.bytes());
+                let acc = match *ty.kind() {
+                    ty::Ref(_, _, m) | ty::RawPtr(_, m) if m.is_mut() => "rw",
+                    _ => "r",
+                };
+                let nn = if attrs.regular.contains(ArgAttribute::NonNull) { ",nn" } else { "" };
+                let al = match attrs.pointee_align {
+                    Some(a) if a.bytes() > 1 => format!(",al={}", a.bytes()),
+                    _ => String::new(),
+                };
+                // RC-83: only a proved (safe Rust slice or str) slice span carries init=.
+                let init = if matches!(len, CheriRangeLen::PairNext) {
+                    cheri_span_init_slice(cx, ty)
+                } else {
+                    String::new()
+                };
+                let v = format!("n=a{li},esz={},acc={acc}{nn}{al}{init},{status}", size.bytes());
                 attributes::apply_to_llfn(
                     llfn,
                     place,
-                    &[llvm::CreateAttrStringValue(cx.llcx, "mem.range", &v)],
+                    &[llvm::CreateAttrStringValue(cx.llcx, "mem.span", &v)],
                 );
             }
         };
@@ -573,6 +684,23 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
             }
         };
 
+        let cheri_ret_own = |attrs: &ArgAttributes, is_pair: bool| -> Option<String> {
+            if attrs.regular.contains(ArgAttribute::BoxFamily)
+                || attrs.regular.contains(ArgAttribute::CheriAssumed)
+            {
+                return None;
+            }
+            let at = if is_pair { ",at=@0" } else { "" };
+            if let Some(a) = attrs.cheri_own.borrowed_from_arg() {
+                let li = llidx.get(a as usize).copied().flatten()?;
+                Some(format!("k=borrowed,from=a{li}{at},st=proved,org=type"))
+            } else if attrs.cheri_own.is_borrowed_static() {
+                Some(format!("k=borrowed{at},st=proved,org=type"))
+            } else {
+                None
+            }
+        };
+
         match &self.ret.mode {
             PassMode::Direct(attrs) => {
                 attrs.apply_attrs_to_llfn(llvm::AttributePlace::ReturnValue, cx, llfn);
@@ -580,6 +708,45 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                     apply_range_attr(llvm::AttributePlace::ReturnValue, scalar);
                 }
                 cheri_range(attrs, llvm::AttributePlace::ReturnValue, None, self.ret.layout.ty);
+                if let Some(v) = cheri_fixed_span(cx, attrs, self.ret.layout.ty) {
+                    attributes::apply_to_llfn(
+                        llfn,
+                        llvm::AttributePlace::ReturnValue,
+                        &[llvm::CreateAttrStringValue(cx.llcx, "mem.span", &v)],
+                    );
+                }
+                if let Some(v) = cheri_ret_own(attrs, false) {
+                    attributes::apply_to_llfn(
+                        llfn,
+                        llvm::AttributePlace::ReturnValue,
+                        &[llvm::CreateAttrStringValue(cx.llcx, "mem.own", &v)],
+                    );
+                }
+                if let Some(v) = cheri_ret_ptr_inits(cx, attrs, self.ret.layout.ty) {
+                    attributes::apply_to_llfn(
+                        llfn,
+                        llvm::AttributePlace::ReturnValue,
+                        &[llvm::CreateAttrStringValue(cx.llcx, "mem.inits", &v)],
+                    );
+                }
+            }
+            PassMode::Pair(a, _) => {
+                if let BackendRepr::ScalarPair { a: scalar_a, .. } = self.ret.layout.backend_repr
+                    && matches!(scalar_a.primitive(), Primitive::Pointer(_))
+                    && let Some(v) = cheri_ret_own(a, true)
+                {
+                    attributes::apply_to_llfn(
+                        llfn,
+                        llvm::AttributePlace::ReturnValue,
+                        &[llvm::CreateAttrStringValue(cx.llcx, "mem.own", &v)],
+                    );
+                } else if let Some(v) = cheri_agg_own_ret(cx, self.ret.layout) {
+                    attributes::apply_to_llfn(
+                        llfn,
+                        llvm::AttributePlace::ReturnValue,
+                        &[llvm::CreateAttrStringValue(cx.llcx, "mem.own", &v)],
+                    );
+                }
             }
             PassMode::Indirect { attrs, meta_attrs: _, address_space: _, mode } => {
                 assert!(*mode == IndirectMode::Pointer);
@@ -589,6 +756,27 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                     cx.type_array(cx.type_i8(), self.ret.layout.size.bytes()),
                 );
                 attributes::apply_to_llfn(llfn, llvm::AttributePlace::Argument(i), &[sret]);
+                if let Some(v) = cheri_agg_own_slot(cx, self.ret.layout, false) {
+                    attributes::apply_to_llfn(
+                        llfn,
+                        llvm::AttributePlace::Argument(i),
+                        &[llvm::CreateAttrStringValue(cx.llcx, "mem.own", &v)],
+                    );
+                }
+                if let Some(v) = cheri_vec_fields_for_layout(cx, self.ret.layout, true) {
+                    attributes::apply_to_llfn(
+                        llfn,
+                        llvm::AttributePlace::Argument(i),
+                        &[llvm::CreateAttrStringValue(cx.llcx, "mem.fields", &v)],
+                    );
+                }
+                if let Some(v) = cheri_inits_for_layout(cx, self.ret.layout) {
+                    attributes::apply_to_llfn(
+                        llfn,
+                        llvm::AttributePlace::Argument(i),
+                        &[llvm::CreateAttrStringValue(cx.llcx, "mem.inits", &v)],
+                    );
+                }
                 if cx.sess().opts.optimize != config::OptLevel::No {
                     attributes::apply_to_llfn(
                         llfn,
@@ -644,6 +832,27 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                         }
                     }
                     cheri_range(attrs, llvm::AttributePlace::Argument(i), None, arg.layout.ty);
+                    if let Some(v) = cheri_fixed_span(cx, attrs, arg.layout.ty) {
+                        attributes::apply_to_llfn(
+                            llfn,
+                            llvm::AttributePlace::Argument(i),
+                            &[llvm::CreateAttrStringValue(cx.llcx, "mem.span", &v)],
+                        );
+                    }
+                    if let Some(v) = cheri_ref_vec_fields(cx, attrs, arg.layout.ty) {
+                        attributes::apply_to_llfn(
+                            llfn,
+                            llvm::AttributePlace::Argument(i),
+                            &[llvm::CreateAttrStringValue(cx.llcx, "mem.fields", &v)],
+                        );
+                    }
+                    if let Some(v) = cheri_mut_slot_own(cx, attrs, arg.layout.ty) {
+                        attributes::apply_to_llfn(
+                            llfn,
+                            llvm::AttributePlace::Argument(i),
+                            &[llvm::CreateAttrStringValue(cx.llcx, "mem.own", &v)],
+                        );
+                    }
                 }
                 PassMode::Indirect {
                     attrs,
@@ -652,6 +861,13 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                     mode: IndirectMode::Pointer,
                 } => {
                     let i = apply(attrs);
+                    if let Some(v) = cheri_vec_fields_for_layout(cx, arg.layout, true) {
+                        attributes::apply_to_llfn(
+                            llfn,
+                            llvm::AttributePlace::Argument(i),
+                            &[llvm::CreateAttrStringValue(cx.llcx, "mem.fields", &v)],
+                        );
+                    }
                     if cx.sess().opts.optimize != config::OptLevel::No {
                         attributes::apply_to_llfn(
                             llfn,
@@ -774,9 +990,65 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
             i += 1;
             i - 1
         };
+        let llidx = cheri_llvm_arg_starts(self);
+        let cheri_ret_own = |attrs: &ArgAttributes, is_pair: bool| -> Option<String> {
+            if attrs.regular.contains(ArgAttribute::BoxFamily)
+                || attrs.regular.contains(ArgAttribute::CheriAssumed)
+            {
+                return None;
+            }
+            let at = if is_pair { ",at=@0" } else { "" };
+            if let Some(a) = attrs.cheri_own.borrowed_from_arg() {
+                let li = llidx.get(a as usize).copied().flatten()?;
+                Some(format!("k=borrowed,from=a{li}{at},st=proved,org=type"))
+            } else if attrs.cheri_own.is_borrowed_static() {
+                Some(format!("k=borrowed{at},st=proved,org=type"))
+            } else {
+                None
+            }
+        };
         match &self.ret.mode {
             PassMode::Direct(attrs) => {
                 attrs.apply_attrs_to_callsite(llvm::AttributePlace::ReturnValue, bx.cx, callsite);
+                if let Some(v) = cheri_fixed_span(bx.cx, attrs, self.ret.layout.ty) {
+                    attributes::apply_to_callsite(
+                        callsite,
+                        llvm::AttributePlace::ReturnValue,
+                        &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.span", &v)],
+                    );
+                }
+                if let Some(v) = cheri_ret_own(attrs, false) {
+                    attributes::apply_to_callsite(
+                        callsite,
+                        llvm::AttributePlace::ReturnValue,
+                        &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.own", &v)],
+                    );
+                }
+                if let Some(v) = cheri_ret_ptr_inits(bx.cx, attrs, self.ret.layout.ty) {
+                    attributes::apply_to_callsite(
+                        callsite,
+                        llvm::AttributePlace::ReturnValue,
+                        &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.inits", &v)],
+                    );
+                }
+            }
+            PassMode::Pair(a, _) => {
+                if let BackendRepr::ScalarPair { a: scalar_a, .. } = self.ret.layout.backend_repr
+                    && matches!(scalar_a.primitive(), Primitive::Pointer(_))
+                    && let Some(v) = cheri_ret_own(a, true)
+                {
+                    attributes::apply_to_callsite(
+                        callsite,
+                        llvm::AttributePlace::ReturnValue,
+                        &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.own", &v)],
+                    );
+                } else if let Some(v) = cheri_agg_own_ret(bx.cx, self.ret.layout) {
+                    attributes::apply_to_callsite(
+                        callsite,
+                        llvm::AttributePlace::ReturnValue,
+                        &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.own", &v)],
+                    );
+                }
             }
             PassMode::Indirect { attrs, meta_attrs: _, address_space: _, mode } => {
                 assert!(*mode == IndirectMode::Pointer);
@@ -786,6 +1058,27 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                     bx.cx.type_array(bx.cx.type_i8(), self.ret.layout.size.bytes()),
                 );
                 attributes::apply_to_callsite(callsite, llvm::AttributePlace::Argument(i), &[sret]);
+                if let Some(v) = cheri_agg_own_slot(bx.cx, self.ret.layout, false) {
+                    attributes::apply_to_callsite(
+                        callsite,
+                        llvm::AttributePlace::Argument(i),
+                        &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.own", &v)],
+                    );
+                }
+                if let Some(v) = cheri_vec_fields_for_layout(bx.cx, self.ret.layout, true) {
+                    attributes::apply_to_callsite(
+                        callsite,
+                        llvm::AttributePlace::Argument(i),
+                        &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.fields", &v)],
+                    );
+                }
+                if let Some(v) = cheri_inits_for_layout(bx.cx, self.ret.layout) {
+                    attributes::apply_to_callsite(
+                        callsite,
+                        llvm::AttributePlace::Argument(i),
+                        &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.inits", &v)],
+                    );
+                }
             }
             PassMode::Cast { cast, pad_i32_count: _ } => {
                 cast.attrs.apply_attrs_to_callsite(
@@ -833,14 +1126,44 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                         &[byref],
                     );
                 }
-                PassMode::Direct(attrs)
-                | PassMode::Indirect {
+                PassMode::Direct(attrs) => {
+                    let i = apply(bx.cx, attrs);
+                    if let Some(v) = cheri_fixed_span(bx.cx, attrs, arg.layout.ty) {
+                        attributes::apply_to_callsite(
+                            callsite,
+                            llvm::AttributePlace::Argument(i),
+                            &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.span", &v)],
+                        );
+                    }
+                    if let Some(v) = cheri_ref_vec_fields(bx.cx, attrs, arg.layout.ty) {
+                        attributes::apply_to_callsite(
+                            callsite,
+                            llvm::AttributePlace::Argument(i),
+                            &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.fields", &v)],
+                        );
+                    }
+                    if let Some(v) = cheri_mut_slot_own(bx.cx, attrs, arg.layout.ty) {
+                        attributes::apply_to_callsite(
+                            callsite,
+                            llvm::AttributePlace::Argument(i),
+                            &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.own", &v)],
+                        );
+                    }
+                }
+                PassMode::Indirect {
                     attrs,
                     meta_attrs: None,
                     address_space: _,
                     mode: IndirectMode::Pointer,
                 } => {
-                    apply(bx.cx, attrs);
+                    let i = apply(bx.cx, attrs);
+                    if let Some(v) = cheri_vec_fields_for_layout(bx.cx, arg.layout, true) {
+                        attributes::apply_to_callsite(
+                            callsite,
+                            llvm::AttributePlace::Argument(i),
+                            &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.fields", &v)],
+                        );
+                    }
                 }
                 PassMode::Indirect {
                     attrs,
@@ -1129,4 +1452,879 @@ fn cheri_contract_canon<'tcx>(
         }
     }
     (!out.is_empty()).then(|| out.join(";"))
+}
+
+/// [LLM-generated] RC-64 (spatial ABI s0.3 rule 4, s6.2): at a call to a function with a
+/// `#[requires]` / `#[mem_contract]` pointer contract, each parameter claim becomes an
+/// assumed "mem.span" on the call-site argument plus
+/// `"mem.claim.src"="valid_slice(p, n) of sum_raw at src/lib.rs:12:1"`. LLVM's
+/// cheri-safety-claims pass proves it from the caller's proved facts or hands it to the
+/// late CHERI lowering as an untrusted claim. A `valid_box` claim and return contracts
+/// get no call-site span (a box is an ownership fact; a return is the callee's claim).
+pub(crate) fn cheri_apply_claim_sites<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+    callsite: &'ll Value,
+    instance: ty::Instance<'tcx>,
+    caller_llfn: &'ll Value,
+) {
+    use rustc_attr_ir::find_attr;
+    let tcx = cx.tcx;
+    if !tcx.sess.target.is_like_cheri {
+        return;
+    }
+    let ty::InstanceKind::Item(def_id) = instance.def else { return };
+    if !matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn) {
+        return;
+    }
+    let Some(canons) = find_attr!(tcx, def_id, RustcMemContract(v) => v.clone()) else { return };
+    let llidx = cheri_llvm_arg_starts(fn_abi);
+    let names = tcx.fn_arg_idents(def_id);
+    let name = |i: usize| -> String {
+        names.get(i).copied().flatten().map(|id| id.to_string()).unwrap_or_else(|| format!("arg{i}"))
+    };
+    let (file, line, col, _, _) = tcx.sess.source_map().span_to_location_info(tcx.def_span(def_id));
+    let at = match file {
+        Some(f) => format!("{}:{line}:{col}", f.name.prefer_remapped_unconditionally()),
+        None => "<unknown>".to_string(),
+    };
+    let callee = tcx.item_name(def_id);
+    // RC-64: a claim at a call inside core/alloc/std's own code (also when instantiated
+    // in a user crate) is marked "mem.claim.lib": counted and enforced like any other,
+    // reported only with -cheri-safety-claims-show-lib.
+    // `any` over the map is order-independent (one llfn has one instance).
+    #[allow(rustc::potential_query_instability)]
+    let caller_is_lib = cx.instances.borrow().iter().any(|(inst, &v)| {
+        std::ptr::eq(v, caller_llfn)
+            && matches!(tcx.crate_name(inst.def_id().krate).as_str(), "core" | "alloc" | "std")
+    });
+    for canon in canons.iter() {
+        for item in canon.as_str().split(';').filter(|s| !s.is_empty()) {
+            let Some((kind, rest)) = item.split_once('(') else { continue };
+            let args: Vec<&str> = rest.trim_end_matches(')').split(',').collect();
+            if !matches!(kind, "slice" | "slice_mut" | "ref" | "ref_mut" | "cstr") {
+                continue;
+            }
+            let Some(p) = args.first().and_then(|a| a.parse::<usize>().ok()) else { continue };
+            let Some(arg) = fn_abi.args.get(p) else { continue };
+            let Some(Some(lp)) = llidx.get(p).copied() else { continue };
+            if !matches!(arg.mode, PassMode::Direct(_)) {
+                continue;
+            }
+            let acc = if kind.ends_with("_mut") { "rw" } else { "r" };
+            let (span, claim) = if kind == "cstr" {
+                ("n=z,esz=1,acc=r,nn,st=assumed,org=src".to_string(), format!("valid_cstr({})", name(p)))
+            } else {
+                let Some(pointee) = arg.layout.ty.builtin_deref(true) else { continue };
+                let l = cx.layout_of(pointee);
+                if !l.is_sized() || l.size.bytes() == 0 {
+                    continue;
+                }
+                let al = match l.align.abi.bytes() {
+                    a if a > 1 => format!(",al={a}"),
+                    _ => String::new(),
+                };
+                let (n, claim) = if kind.starts_with("slice") {
+                    let Some(len) = args.get(1).and_then(|a| a.parse::<usize>().ok()) else { continue };
+                    let Some(Some(ll)) = llidx.get(len).copied() else { continue };
+                    (format!("a{ll}"), format!("valid_{kind}({}, {})", name(p), name(len)))
+                } else {
+                    ("c1".to_string(), format!("valid_{kind}({})", name(p)))
+                };
+                (format!("n={n},esz={},acc={acc},nn{al},st=assumed,org=src", l.size.bytes()), claim)
+            };
+            let src = format!("{claim} of {callee} at {at}");
+            attributes::apply_to_callsite(
+                callsite,
+                llvm::AttributePlace::Argument(lp),
+                &[
+                    llvm::CreateAttrStringValue(cx.llcx, "mem.span", &span),
+                    llvm::CreateAttrStringValue(cx.llcx, "mem.claim.src", &src),
+                ],
+            );
+            if caller_is_lib {
+                attributes::apply_to_callsite(
+                    callsite,
+                    llvm::AttributePlace::Argument(lp),
+                    &[llvm::CreateAttrString(cx.llcx, "mem.claim.lib")],
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// [LLM-generated] Temporal ABI (t0.4 3.4, 3.5): owned pointers inside
+// aggregates (`sret` returns, direct `Pair` returns, and `&mut` out-slots).
+// Every offset, tag offset, and integer width is derived from `TyAndLayout`.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, PartialEq, Eq)]
+struct CheriOwnCond {
+    off: u64,
+    bits: u32,
+    eq: bool,
+    val: i64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct CheriOwnedField {
+    off: u64,
+    fam: &'static str,
+    cond: Option<CheriOwnCond>,
+}
+
+fn cheri_struct_field_by_name<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+    name: &str,
+) -> Option<(u64, rustc_middle::ty::layout::TyAndLayout<'tcx>)> {
+    let ty::Adt(adt, _) = *layout.ty.kind() else { return None };
+    if !adt.is_struct() {
+        return None;
+    }
+    let variant = adt.non_enum_variant();
+    for (idx, field) in variant.fields.iter().enumerate() {
+        if field.name.as_str() == name {
+            let off = layout.fields.offset(idx).bytes();
+            let fl = layout.field(cx, idx);
+            return Some((off, fl));
+        }
+    }
+    None
+}
+
+fn cheri_discr_to_i64(val: u128, bits: u32, signed: bool) -> Option<i64> {
+    if !matches!(bits, 8 | 16 | 32 | 64 | 128) {
+        return None;
+    }
+    if signed {
+        let shift = 128 - bits;
+        let sext = ((val as i128) << shift) >> shift;
+        i64::try_from(sext).ok()
+    } else {
+        i64::try_from(val).ok()
+    }
+}
+
+fn cheri_collect_owned_fields<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+    base_off: u64,
+    cond: Option<CheriOwnCond>,
+    depth: u32,
+    out: &mut Vec<CheriOwnedField>,
+) {
+    use rustc_abi::{TagEncoding, Variants};
+    use rustc_hir::attrs::lang_items::LangItem;
+    use rustc_span::sym;
+
+    if depth > 8 || layout.is_zst() || !layout.is_sized() {
+        return;
+    }
+    let tcx = cx.tcx;
+
+    // 1. Box<T, Global> with sized non-ZST pointee.
+    if layout.ty.is_box_global(tcx) {
+        let pointee = layout.ty.expect_boxed_ty();
+        let pl = cx.layout_of(pointee);
+        if pl.is_sized() && !pl.is_zst() {
+            out.push(CheriOwnedField { off: base_off, fam: "__rust_alloc", cond });
+        }
+        return;
+    }
+
+    // 2. Vec<T, Global> with sized non-ZST element: owns its buffer when cap != 0
+    //    (when cap == 0 the pointer is NonNull::dangling(), not null).
+    if let ty::Adt(adt, args) = *layout.ty.kind()
+        && tcx.is_diagnostic_item(sym::Vec, adt.did())
+    {
+        let is_global = match args.get(1) {
+            None => true,
+            Some(a) => a.expect_ty().ty_adt_def().is_some_and(|d| {
+                tcx.is_lang_item(d.did(), LangItem::GlobalAlloc)
+            }),
+        };
+        if !is_global || cond.is_some() {
+            return;
+        }
+        let elem_ty = args.type_at(0);
+        let el = cx.layout_of(elem_ty);
+        if !el.is_sized() || el.is_zst() {
+            return;
+        }
+        if let Some((buf_off, buf_l)) = cheri_struct_field_by_name(cx, layout, "buf")
+            && let Some((inner_off, inner_l)) = cheri_struct_field_by_name(cx, buf_l, "inner")
+            && let Some((ptr_off, _)) = cheri_struct_field_by_name(cx, inner_l, "ptr")
+            && let Some((cap_off, cap_l)) = cheri_struct_field_by_name(cx, inner_l, "cap")
+        {
+            let cap_bits = cap_l.size.bits() as u32;
+            if matches!(cap_bits, 8 | 16 | 32 | 64 | 128) {
+                out.push(CheriOwnedField {
+                    off: base_off + buf_off + inner_off + ptr_off,
+                    fam: "__rust_alloc",
+                    cond: Some(CheriOwnCond {
+                        off: base_off + buf_off + inner_off + cap_off,
+                        bits: cap_bits,
+                        eq: false,
+                        val: 0,
+                    }),
+                });
+            }
+        }
+        return;
+    }
+
+    // 3. Tuples and structs (including String -> Vec<u8, Global>).
+    //    Unions (e.g. MaybeUninit) and ManuallyDrop are skipped.
+    match *layout.ty.kind() {
+        ty::Tuple(_) => {
+            for i in 0..layout.fields.count() {
+                let f_off = base_off + layout.fields.offset(i).bytes();
+                let f_l = layout.field(cx, i);
+                cheri_collect_owned_fields(cx, f_l, f_off, cond.clone(), depth + 1, out);
+            }
+            return;
+        }
+        ty::Adt(adt, _) if adt.is_struct() => {
+            if tcx.is_lang_item(adt.did(), LangItem::ManuallyDrop) {
+                return;
+            }
+            for i in 0..layout.fields.count() {
+                let f_off = base_off + layout.fields.offset(i).bytes();
+                let f_l = layout.field(cx, i);
+                cheri_collect_owned_fields(cx, f_l, f_off, cond.clone(), depth + 1, out);
+            }
+            return;
+        }
+        ty::Adt(adt, _) if adt.is_enum() => {}
+        _ => return,
+    }
+
+    // 4. Enums.
+    match &layout.variants {
+        Variants::Empty => {}
+        Variants::Single { index } => {
+            let v_l = layout.for_variant(cx, *index);
+            for i in 0..v_l.fields.count() {
+                let f_off = base_off + v_l.fields.offset(i).bytes();
+                let f_l = v_l.field(cx, i);
+                cheri_collect_owned_fields(cx, f_l, f_off, cond.clone(), depth + 1, out);
+            }
+        }
+        Variants::Multiple { tag, tag_encoding, tag_field, variants } => {
+            let tag_off = base_off + layout.fields.offset(tag_field.as_usize()).bytes();
+            let tag_bits = tag.in_memory_size(cx).bits() as u32;
+            let tag_int_signed = match tag.primitive() {
+                Primitive::Int(_, s) => Some(s),
+                _ => None,
+            };
+            match tag_encoding {
+                TagEncoding::Direct => {
+                    let Some(signed) = tag_int_signed else { return };
+                    if !matches!(tag_bits, 8 | 16 | 32 | 64 | 128) {
+                        return;
+                    }
+                    let mut inhabited: Vec<(Option<i64>, Vec<CheriOwnedField>)> = Vec::new();
+                    for (v_idx, v_layout) in variants.iter_enumerated() {
+                        if v_layout.is_uninhabited() {
+                            continue;
+                        }
+                        let discr = layout.ty.discriminant_for_variant(tcx, v_idx);
+                        let dval = discr
+                            .and_then(|d| cheri_discr_to_i64(d.val, tag_bits, signed));
+                        let vl = layout.for_variant(cx, v_idx);
+                        let mut vf = Vec::new();
+                        for i in 0..vl.fields.count() {
+                            let f_off = base_off + vl.fields.offset(i).bytes();
+                            let f_l = vl.field(cx, i);
+                            cheri_collect_owned_fields(cx, f_l, f_off, None, depth + 1, &mut vf);
+                        }
+                        inhabited.push((dval, vf));
+                    }
+                    if inhabited.is_empty() {
+                        return;
+                    }
+                    // Collapse unconditional fields shared by every inhabited variant
+                    // (e.g. Result<Box<S>, Box<u64>> owns __rust_alloc at offset 16 in
+                    // both Ok and Err).
+                    let mut collapsed: Vec<(u64, &'static str)> = Vec::new();
+                    for f in &inhabited[0].1 {
+                        if f.cond.is_none()
+                            && inhabited[1..].iter().all(|(_, vf)| {
+                                vf.iter().any(|g| {
+                                    g.cond.is_none() && g.off == f.off && g.fam == f.fam
+                                })
+                            })
+                            && !collapsed.contains(&(f.off, f.fam))
+                        {
+                            collapsed.push((f.off, f.fam));
+                            out.push(CheriOwnedField {
+                                off: f.off,
+                                fam: f.fam,
+                                cond: cond.clone(),
+                            });
+                        }
+                    }
+                    if cond.is_some() {
+                        return;
+                    }
+                    for (dval, vf) in inhabited {
+                        let Some(val) = dval else { continue };
+                        for f in vf {
+                            if f.cond.is_some() || collapsed.contains(&(f.off, f.fam)) {
+                                continue;
+                            }
+                            out.push(CheriOwnedField {
+                                off: f.off,
+                                fam: f.fam,
+                                cond: Some(CheriOwnCond {
+                                    off: tag_off,
+                                    bits: tag_bits,
+                                    eq: true,
+                                    val,
+                                }),
+                            });
+                        }
+                    }
+                }
+                TagEncoding::Niche { untagged_variant, niche_variants, niche_start } => {
+                    let single_niche = niche_variants.start == niche_variants.last;
+                    let ul = layout.for_variant(cx, *untagged_variant);
+                    let mut uf = Vec::new();
+                    for i in 0..ul.fields.count() {
+                        let f_off = base_off + ul.fields.offset(i).bytes();
+                        let f_l = ul.field(cx, i);
+                        cheri_collect_owned_fields(cx, f_l, f_off, None, depth + 1, &mut uf);
+                    }
+                    if single_niche {
+                        for f in uf {
+                            if f.cond.is_some() {
+                                continue;
+                            }
+                            if *niche_start == 0 && f.off == tag_off {
+                                // Null niche at the owned pointer's own offset
+                                // (Option<Box<T>>, Result<Box<T>, ()>): null satisfies
+                                // k=own vacuously, so no when= guard is needed.
+                                out.push(CheriOwnedField {
+                                    off: f.off,
+                                    fam: f.fam,
+                                    cond: cond.clone(),
+                                });
+                            } else if cond.is_none()
+                                && let Some(signed) = tag_int_signed
+                                && let Some(nv) =
+                                    cheri_discr_to_i64(*niche_start, tag_bits, signed)
+                            {
+                                out.push(CheriOwnedField {
+                                    off: f.off,
+                                    fam: f.fam,
+                                    cond: Some(CheriOwnCond {
+                                        off: tag_off,
+                                        bits: tag_bits,
+                                        eq: false,
+                                        val: nv,
+                                    }),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn cheri_format_owned_entries(
+    fields: &[CheriOwnedField],
+    at_out: bool,
+    inout: bool,
+) -> String {
+    let mut parts = Vec::with_capacity(fields.len());
+    for f in fields {
+        let place = if at_out { format!("out@{}", f.off) } else { format!("@{}", f.off) };
+        let io = if at_out && inout { ",inout" } else { "" };
+        let when = match &f.cond {
+            Some(c) => {
+                let wp = if at_out { format!("out@{}", c.off) } else { format!("ret@{}", c.off) };
+                let op = if c.eq { "==" } else { "!=" };
+                format!(",when={wp}:i{}{op}{}", c.bits, c.val)
+            }
+            None => String::new(),
+        };
+        parts.push(format!("k=own,fam={},at={place}{io}{when},st=proved,org=type", f.fam));
+    }
+    parts.join(";")
+}
+
+/// Direct `PassMode::Pair` aggregate return (e.g. `(Box<A>, Box<B>)`, `Result<Box<A>, Box<B>>`).
+fn cheri_agg_own_ret<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+) -> Option<String> {
+    if !cx.tcx.sess.target.is_like_cheri {
+        return None;
+    }
+    let mut fields = Vec::new();
+    cheri_collect_owned_fields(cx, layout, 0, None, 0, &mut fields);
+    if fields.is_empty() {
+        return None;
+    }
+    // For a ScalarPair return `{ a, b }`, a tag condition at offset 0 reads LLVM
+    // field 0 whose integer width is `a.size(cx).bits()` (e.g. i128 for Result<Box, &T>).
+    if let BackendRepr::ScalarPair { a, .. } = layout.backend_repr
+        && matches!(a.primitive(), Primitive::Int(..))
+    {
+        let a_bits = a.in_memory_size(cx).bits() as u32;
+        if matches!(a_bits, 8 | 16 | 32 | 64 | 128) {
+            for f in &mut fields {
+                if let Some(c) = &mut f.cond
+                    && c.off == 0
+                {
+                    c.bits = a_bits;
+                }
+            }
+        }
+    }
+    Some(cheri_format_owned_entries(&fields, false, false))
+}
+
+/// `sret` return slot (`inout = false`) or `&mut` out-slot (`inout = true`).
+fn cheri_agg_own_slot<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+    inout: bool,
+) -> Option<String> {
+    if !cx.tcx.sess.target.is_like_cheri {
+        return None;
+    }
+    let mut fields = Vec::new();
+    cheri_collect_owned_fields(cx, layout, 0, None, 0, &mut fields);
+    if fields.is_empty() {
+        return None;
+    }
+    let tail = cheri_format_owned_entries(&fields, true, inout);
+    Some(format!("k=borrow,mut,st=proved,org=type;{tail}"))
+}
+
+/// `&mut T` parameter whose pointee `T` holds owned pointer(s) (`&mut Option<Box<T>>`,
+/// `&mut Vec<T>`, `&mut Box<T>`, ...): appends `at=out@OFF,inout` entries to `k=borrow,mut`.
+fn cheri_mut_slot_own<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    attrs: &ArgAttributes,
+    ty: Ty<'tcx>,
+) -> Option<String> {
+    if !cx.tcx.sess.target.is_like_cheri
+        || attrs.regular.contains(ArgAttribute::CheriAssumed)
+        || attrs.regular.contains(ArgAttribute::BoxFamily)
+    {
+        return None;
+    }
+    let ty::Ref(_, pointee_ty, m) = *ty.kind() else { return None };
+    if !m.is_mut() {
+        return None;
+    }
+    let pointee_layout = cx.layout_of(pointee_ty);
+    cheri_agg_own_slot(cx, pointee_layout, true)
+}
+
+// ---------------------------------------------------------------------------
+// [LLM-generated] Spatial ABI (s0.3 + u0.3 proposals #2 and #6):
+// - Fixed-size `"mem.span"` on thin references (`&T`, `&mut T`, `&[T; N]`,
+//   `Option<&T>`, `Option<&mut T>`, `Box<T>`, `Option<Box<T>>`) on both
+//   parameters and returns.
+// - `"mem.fields"` on `&Vec<T>`, `&mut Vec<T>`, `&String`, `&mut String`,
+//   and indirect `Vec<T>` / `String` slots (`sret` and by-value).
+// ---------------------------------------------------------------------------
+
+enum CheriThinPtr<'tcx> {
+    Ref { pointee: Ty<'tcx>, is_mut: bool, nullable: bool },
+    Box { pointee: Ty<'tcx>, nullable: bool },
+}
+
+fn cheri_thin_ptr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<CheriThinPtr<'tcx>> {
+    use rustc_span::sym;
+    match *ty.kind() {
+        ty::Ref(_, pointee, m) => {
+            Some(CheriThinPtr::Ref { pointee, is_mut: m.is_mut(), nullable: false })
+        }
+        _ if ty.is_box_global(tcx) => {
+            Some(CheriThinPtr::Box { pointee: ty.expect_boxed_ty(), nullable: false })
+        }
+        ty::Adt(adt, args) if tcx.is_diagnostic_item(sym::Option, adt.did()) => {
+            let inner = args.type_at(0);
+            match *inner.kind() {
+                ty::Ref(_, pointee, m) => {
+                    Some(CheriThinPtr::Ref { pointee, is_mut: m.is_mut(), nullable: true })
+                }
+                _ if inner.is_box_global(tcx) => {
+                    Some(CheriThinPtr::Box { pointee: inner.expect_boxed_ty(), nullable: true })
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Fixed-size `"mem.span"` for a `PassMode::Direct` safe thin pointer.
+fn cheri_fixed_span<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    attrs: &ArgAttributes,
+    ty: Ty<'tcx>,
+) -> Option<String> {
+    use rustc_middle::ty::consts::ConstExt;
+    let tcx = cx.tcx;
+    if !tcx.sess.target.is_like_cheri
+        || attrs.regular.contains(ArgAttribute::CheriAssumed)
+        || attrs.regular.contains(ArgAttribute::CStr)
+        || attrs.cheri.get_range().is_some()
+    {
+        return None;
+    }
+    let ptr = cheri_thin_ptr(tcx, ty)?;
+    let (pointee, is_rw, nullable) = match ptr {
+        CheriThinPtr::Ref { pointee, is_mut, nullable } => {
+            let rw = is_mut
+                || !pointee.is_freeze(tcx, ty::TypingEnv::fully_monomorphized());
+            (pointee, rw, nullable)
+        }
+        CheriThinPtr::Box { pointee, nullable } => (pointee, true, nullable),
+    };
+    let pl = cx.layout_of(pointee);
+    if !pl.is_sized() || pl.is_zst() {
+        return None;
+    }
+    let (count, esz) = match *pointee.kind() {
+        ty::Array(elem_ty, len_const) => {
+            if let Some(n) = len_const.try_to_target_usize(tcx)
+                && n > 0
+            {
+                let el = cx.layout_of(elem_ty);
+                if el.is_sized() && !el.is_zst() {
+                    (n, el.size.bytes())
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        _ => (1u64, pl.size.bytes()),
+    };
+    let acc = if is_rw { "rw" } else { "r" };
+    let null = if nullable { ",ornull" } else { ",nn" };
+    let al = match pl.align.abi.bytes() {
+        a if a > 1 => format!(",al={a}"),
+        _ => String::new(),
+    };
+    let init = cheri_span_init_fixed(cx, pl);
+    Some(format!("n=c{count},esz={esz},acc={acc}{null}{al}{init},st=proved,org=type"))
+}
+
+/// `"mem.fields"` for a `Vec<T, Global>` or `String` layout (`len` and `cap` spans).
+fn cheri_vec_fields_for_layout<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+    is_mut: bool,
+) -> Option<String> {
+    use rustc_hir::attrs::lang_items::LangItem;
+    use rustc_span::sym;
+
+    let tcx = cx.tcx;
+    if !tcx.sess.target.is_like_cheri || !layout.is_sized() || layout.is_zst() {
+        return None;
+    }
+    // Unwrap String -> Vec<u8, Global> via its `vec` field.
+    let (base_off, vec_l) = if let ty::Adt(adt, _) = *layout.ty.kind()
+        && tcx.is_lang_item(adt.did(), LangItem::String)
+    {
+        cheri_struct_field_by_name(cx, layout, "vec")?
+    } else {
+        (0u64, layout)
+    };
+    let ty::Adt(adt, args) = *vec_l.ty.kind() else { return None };
+    if !tcx.is_diagnostic_item(sym::Vec, adt.did()) {
+        return None;
+    }
+    let is_global = match args.get(1) {
+        None => true,
+        Some(a) => a.expect_ty().ty_adt_def().is_some_and(|d| {
+            tcx.is_lang_item(d.did(), LangItem::GlobalAlloc)
+        }),
+    };
+    if !is_global {
+        return None;
+    }
+    let elem_ty = args.type_at(0);
+    let el = cx.layout_of(elem_ty);
+    if !el.is_sized() || el.is_zst() {
+        return None;
+    }
+    let esz = el.size.bytes();
+    let (buf_off, buf_l) = cheri_struct_field_by_name(cx, vec_l, "buf")?;
+    let (inner_off, inner_l) = cheri_struct_field_by_name(cx, buf_l, "inner")?;
+    let (ptr_off, _) = cheri_struct_field_by_name(cx, inner_l, "ptr")?;
+    let (cap_off, _) = cheri_struct_field_by_name(cx, inner_l, "cap")?;
+    let (len_off, _) = cheri_struct_field_by_name(cx, vec_l, "len")?;
+    let p = base_off + buf_off + inner_off + ptr_off;
+    let c = base_off + buf_off + inner_off + cap_off;
+    let l = base_off + len_off;
+    let rw = is_mut || !elem_ty.is_freeze(tcx, ty::TypingEnv::fully_monomorphized());
+    let acc = if rw { "rw" } else { "r" };
+    Some(format!(
+        "p={p},n=@{l},esz={esz},acc={acc},st=proved,org=type;p={p},n=@{c},esz={esz},acc={acc},st=proved,org=alloc"
+    ))
+}
+
+/// `"mem.fields"` for `&Vec<T>`, `&mut Vec<T>`, `&String`, `&mut String` parameters.
+fn cheri_ref_vec_fields<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    attrs: &ArgAttributes,
+    ty: Ty<'tcx>,
+) -> Option<String> {
+    if !cx.tcx.sess.target.is_like_cheri
+        || attrs.regular.contains(ArgAttribute::CheriAssumed)
+        || attrs.regular.contains(ArgAttribute::BoxFamily)
+    {
+        return None;
+    }
+    let ty::Ref(_, pointee_ty, m) = *ty.kind() else { return None };
+    let pl = cx.layout_of(pointee_ty);
+    cheri_vec_fields_for_layout(cx, pl, m.is_mut())
+}
+
+// ---------------------------------------------------------------------------
+// [LLM-generated] Initialization ABI (u0.2 6.3): `"mem.inits"` on `sret`
+// return slots and non-null returned pointers (`Box<T>`, `&T`, `&mut T`).
+// Derives exact initialized byte ranges from `TyAndLayout`, excluding padding
+// and unions (such as `MaybeUninit<T>`).
+// ---------------------------------------------------------------------------
+
+fn cheri_collect_init_ranges<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+    base_off: u64,
+    depth: u32,
+    out: &mut Vec<(u64, u64)>,
+) {
+    use rustc_abi::Variants;
+    use rustc_middle::ty::consts::ConstExt;
+
+    if depth > 8 || layout.is_zst() || !layout.is_sized() {
+        return;
+    }
+    let tcx = cx.tcx;
+    match *layout.ty.kind() {
+        ty::Bool
+        | ty::Char
+        | ty::Int(_)
+        | ty::Uint(_)
+        | ty::Float(_)
+        | ty::RawPtr(..)
+        | ty::Ref(..)
+        | ty::FnPtr(..) => {
+            out.push((base_off, base_off + layout.size.bytes()));
+        }
+        _ if layout.ty.is_box() => {
+            out.push((base_off, base_off + layout.size.bytes()));
+        }
+        ty::Pat(base, _) => {
+            cheri_collect_init_ranges(cx, cx.layout_of(base), base_off, depth + 1, out);
+        }
+        ty::Array(elem_ty, len_const) => {
+            let Some(n) = len_const.try_to_target_usize(tcx) else { return };
+            if n == 0 {
+                return;
+            }
+            let el = cx.layout_of(elem_ty);
+            if !el.is_sized() || el.is_zst() {
+                return;
+            }
+            let mut elem_ranges = Vec::new();
+            cheri_collect_init_ranges(cx, el, 0, depth + 1, &mut elem_ranges);
+            cheri_merge_ranges(&mut elem_ranges);
+            let esz = el.size.bytes();
+            if elem_ranges == [(0, esz)] {
+                out.push((base_off, base_off + layout.size.bytes()));
+            } else if n <= 16 {
+                for k in 0..n {
+                    let off = base_off + k * esz;
+                    for &(lo, hi) in &elem_ranges {
+                        out.push((off + lo, off + hi));
+                    }
+                }
+            }
+        }
+        ty::Tuple(_) => {
+            for i in 0..layout.fields.count() {
+                let f_off = base_off + layout.fields.offset(i).bytes();
+                let f_l = layout.field(cx, i);
+                cheri_collect_init_ranges(cx, f_l, f_off, depth + 1, out);
+            }
+        }
+        ty::Adt(adt, _) if adt.is_struct() => {
+            if matches!(layout.fields, rustc_abi::FieldsShape::Primitive) {
+                out.push((base_off, base_off + layout.size.bytes()));
+            } else {
+                for i in 0..layout.fields.count() {
+                    let f_off = base_off + layout.fields.offset(i).bytes();
+                    let f_l = layout.field(cx, i);
+                    cheri_collect_init_ranges(cx, f_l, f_off, depth + 1, out);
+                }
+            }
+        }
+        ty::Adt(adt, _) if adt.is_union() => {
+            // Unions (including MaybeUninit<T>) carry no guaranteed initialized bytes.
+        }
+        ty::Adt(adt, _) if adt.is_enum() => match &layout.variants {
+            Variants::Empty => {}
+            Variants::Single { index } => {
+                let v_l = layout.for_variant(cx, *index);
+                for i in 0..v_l.fields.count() {
+                    let f_off = base_off + v_l.fields.offset(i).bytes();
+                    let f_l = v_l.field(cx, i);
+                    cheri_collect_init_ranges(cx, f_l, f_off, depth + 1, out);
+                }
+            }
+            Variants::Multiple { tag, tag_field, .. } => {
+                let tag_off = base_off + layout.fields.offset(tag_field.as_usize()).bytes();
+                let tag_sz = tag.in_memory_size(cx).bytes();
+                if tag_sz > 0 {
+                    out.push((tag_off, tag_off + tag_sz));
+                }
+            }
+        },
+        _ => {}
+    }
+}
+
+fn cheri_merge_ranges(ranges: &mut Vec<(u64, u64)>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for &(lo, hi) in ranges.iter() {
+        if hi <= lo {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1
+        {
+            if hi > last.1 {
+                last.1 = hi;
+            }
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    *ranges = merged;
+}
+
+// ---------------------------------------------------------------------------
+// [LLM-generated] RC-83 (initialization ABI u0.2 6.3): the init= key of a
+// proved "mem.span", derived from the pointee's TyAndLayout with the same
+// initialized-byte walker as "mem.inits". Rules:
+// - fixed-size span (n=cN: &T, &mut T, &[T; N], Box<T>, Option<&T>):
+//   the ranges cover [0, size) -> ,init=all; some but not all bytes are
+//   initialized (padding, multi-variant enum payload, unions) ->
+//   ,init=<lo>:<hi>[+...] naming the initialized bytes; none -> no init=.
+// - slice span (n=aK: &[T], &mut [T], &str, &mut str): ,init=all only if the
+//   element type is fully initialized; otherwise no init= (one range list
+//   cannot name the repeated per-element gaps of a slice).
+// init= goes after al= and before st=, as printSpan writes it.
+// ---------------------------------------------------------------------------
+
+/// Initialized byte ranges of layout, merged and sorted.
+fn cheri_init_ranges_of<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+) -> Vec<(u64, u64)> {
+    let mut ranges = Vec::new();
+    cheri_collect_init_ranges(cx, layout, 0, 0, &mut ranges);
+    cheri_merge_ranges(&mut ranges);
+    ranges
+}
+
+/// Whether every byte of layout is initialized by its type.
+fn cheri_fully_initialized<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+) -> bool {
+    layout.is_sized() && cheri_init_ranges_of(cx, layout) == [(0, layout.size.bytes())]
+}
+
+/// The init= key for a fixed-size span whose pointee has layout, or "".
+fn cheri_span_init_fixed<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+) -> String {
+    if !layout.is_sized() || layout.is_zst() {
+        return String::new();
+    }
+    let ranges = cheri_init_ranges_of(cx, layout);
+    if ranges.is_empty() {
+        return String::new();
+    }
+    if ranges == [(0, layout.size.bytes())] {
+        return ",init=all".to_string();
+    }
+    let r = ranges.iter().map(|(lo, hi)| format!("{lo}:{hi}")).collect::<Vec<_>>().join("+");
+    format!(",init={r}")
+}
+
+/// ,init=all for a slice span whose element type is fully initialized, or "".
+fn cheri_span_init_slice<'tcx>(cx: &CodegenCx<'_, 'tcx>, ty: Ty<'tcx>) -> String {
+    let elem = match *ty.kind() {
+        ty::Ref(_, p, _) => match *p.kind() {
+            ty::Slice(e) => e,
+            ty::Str => cx.tcx.types.u8,
+            _ => return String::new(),
+        },
+        _ => return String::new(),
+    };
+    let el = cx.layout_of(elem);
+    if !el.is_zst() && cheri_fully_initialized(cx, el) { ",init=all".to_string() } else { String::new() }
+}
+
+/// `"mem.inits"="r=lo:hi[+lo:hi...],st=proved,org=type"` for a value layout (e.g. `sret`).
+fn cheri_inits_for_layout<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+) -> Option<String> {
+    if !cx.tcx.sess.target.is_like_cheri || !layout.is_sized() || layout.is_zst() {
+        return None;
+    }
+    let mut ranges = Vec::new();
+    cheri_collect_init_ranges(cx, layout, 0, 0, &mut ranges);
+    cheri_merge_ranges(&mut ranges);
+    if ranges.is_empty() {
+        return None;
+    }
+    let r = ranges
+        .iter()
+        .map(|(lo, hi)| format!("{lo}:{hi}"))
+        .collect::<Vec<_>>()
+        .join("+");
+    Some(format!("r={r},st=proved,org=type"))
+}
+
+/// `"mem.inits"` on a non-null direct returned pointer (`Box<T, Global>`, `&T`, `&mut T`).
+fn cheri_ret_ptr_inits<'ll, 'tcx>(
+    cx: &CodegenCx<'ll, 'tcx>,
+    attrs: &ArgAttributes,
+    ty: Ty<'tcx>,
+) -> Option<String> {
+    let tcx = cx.tcx;
+    if !tcx.sess.target.is_like_cheri || attrs.regular.contains(ArgAttribute::CheriAssumed) {
+        return None;
+    }
+    let pointee = match *ty.kind() {
+        ty::Ref(_, p, _) => p,
+        _ if ty.is_box_global(tcx) => ty.expect_boxed_ty(),
+        _ => return None,
+    };
+    let pl = cx.layout_of(pointee);
+    cheri_inits_for_layout(cx, pl)
 }

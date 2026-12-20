@@ -372,9 +372,9 @@ pub trait BuilderMethods<'a, 'tcx>:
         self.mem_fact(tag, ops)
     }
     /// [LLM-generated] M7.1d B3a: attach a string parameter attribute
-    /// (`mem.ffi_borrow` / `mem.ffi_retain`) to argument `index` of the
-    /// next `call` / `invoke`.
-    fn mem_pending_param_attr(&mut self, _index: u32, _name: &'static str) {}
+    /// `name`=`value` (RC-63: `"mem.own"="k=borrow,..."` / `"k=retain,..."`) to
+    /// argument `index` of the next `call` / `invoke`.
+    fn mem_pending_param_attr(&mut self, _index: u32, _name: &'static str, _value: &'static str) {}
 
     /// Remember that `slot` (`bytes` wide) was the source of an owner move and
     /// still holds the value. No fact is emitted yet.

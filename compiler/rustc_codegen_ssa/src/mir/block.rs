@@ -256,7 +256,8 @@ impl<'a, 'tcx> TerminatorCodegenHelper<'tcx> {
         );
 
         // M5r: pending `"mem.check"` / `"mem.free"` bundle and `!mem.last_use`.
-        // M7.1d B3a: pending `mem.ffi_borrow` / `mem.ffi_retain` param attrs.
+        // M7.1d B3a: pending `"mem.own"` k=borrow / k=retain param attrs (RC-63; were
+        // `mem.ffi_borrow` / `mem.ffi_retain`).
         fx.mem_ffi_prepare(bx, fn_abi, instance);
         let call_scope = fx.mir[self.bb].terminator().source_info.scope;
         fx.mem_prepare_call(bx, fn_abi, llargs, instance, call_scope);

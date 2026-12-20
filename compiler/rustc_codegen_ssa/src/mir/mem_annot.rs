@@ -13,17 +13,21 @@
 //! - `%q = llvm.mem.claim(p, bytes, flags)` at the former M3.x narrow points
 //!   (export entry, untrusted call returns, `&*raw`, transmute raw->ref, memcpy/memset
 //!   operands, the library `cheri_contract_narrow` intrinsic).
-//! - `"mem.free"(p)` operand bundle on deallocator calls (`#[rustc_deallocator]`).
-//! - `!mem.last_use !{loan}` on the last use of simple loans (see `find_last_uses`).
+//! - `"mem.free"(p, i64 info)` operand bundle on deallocator calls (`#[rustc_deallocator]`);
+//!   RC-63: `info` = status proved, origin `type` (`MEM_FACT_PROVED_TYPE`).
+//! - `!mem.last_use !{loan}` on the last use of simple loans (see `find_last_uses`);
+//!   RC-63: with `!mem.status !{i64 info}` (proved, origin `type`) on the same carrier, as
+//!   on `!mem.loan` stores.
 //! - `call void @llvm.mem.fact() [ "mem.loan_into"(ptr owner_ptr_field, ptr loan_val, i64 id) ]`
 //!   after a call that may have stored loan `id` into a local `Vec`/`Box` (M7.1b). The
 //!   late pass re-reads the header and nulls only slots equal to `loan_val`. Same-value
 //!   collisions (another longer loan of the same place, or an unknown reference, in that
 //!   owner) emit nothing.
-//! - `call void @llvm.mem.fact() [ "mem.move"(ptr) ]` after a move of `Box` or `Vec`
-//!   (or `Option` of those) out of a local memory place (M7.1a). The operand is the
-//!   source slot. A scalar load records a read. A memory operand records the slot
-//!   and does not emit yet. Each later full-size copy into a different pointer, or
+//! - `call void @llvm.mem.fact() [ "mem.move"(ptr, i64 info) ]` after a move of `Box` or
+//!   `Vec` (or `Option` of those) out of a local memory place (M7.1a). The operand is the
+//!   source slot; RC-63: `info` as for `"mem.free"`. A scalar load records a read. A
+//!   memory operand records the slot and does not emit yet. Each later full-size copy
+//!   into a different pointer, or
 //!   a by-value call that is handed the slot, moves the single fact to after that
 //!   read. A partial copy retires the slot with no fact. `-Zcheri-annotate` on a
 //!   CHERI target gates it, the same as the loan facts.
@@ -52,10 +56,14 @@
 //!   *after* the fact. Facts are never emitted in core/alloc or in non-local
 //!   monomorphized functions.
 //!
-//! - `"mem.ffi_borrow"` / `"mem.ffi_retain"` parameter attributes on
-//!   data-capability arguments of `extern "C"` calls (M7.1d B3a). rustc
-//!   decides borrow vs retain; the late CHERI pass drops Global
-//!   (`candperm` of `~CHERI_PERM_GLOBAL`) on borrow arguments only.
+//! - `"mem.own"="k=borrow,..."` / `"mem.own"="k=retain,..."` parameter
+//!   attributes (RC-63, temporal ABI t0.2 3.1; were `"mem.ffi_borrow"` /
+//!   `"mem.ffi_retain"`) on data-capability arguments of `extern "C"` calls
+//!   (M7.1d B3a). rustc decides borrow vs retain; the late CHERI pass drops
+//!   Global (`candperm` of `~CHERI_PERM_GLOBAL`) on borrow arguments only.
+//!   Status: a reference passed by default is a proved borrow (`org=type`),
+//!   a raw pointer passed by default an assumed one; `into_raw` makes a
+//!   proved retain; the attribute overrides are assumed (`org=src`).
 //!   Default is borrow. Retain is automatic at `into_raw` and is implied
 //!   by skipping allocator lang items and the memcpy family. Overrides:
 //!   `#[cheri::ffi_retain]` / `#[cheri::ffi_borrow]` on the extern fn or
@@ -95,7 +103,7 @@ use rustc_middle::ty::layout::{HasTyCtxt, HasTypingEnv, LayoutOf};
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeVisitableExt};
 use rustc_span::def_id::DefId;
 use rustc_span::{sym, Symbol};
-use rustc_target::callconv::{FnAbi, PassMode};
+use rustc_target::callconv::{ArgAttribute, FnAbi, PassMode};
 
 use super::operand::{OperandRef, OperandValue};
 use super::{FunctionCx, LocalRef};
@@ -118,6 +126,17 @@ pub(crate) const CF_NULLABLE: u64 = 1 << 9;
 /// R1 addition: the claimed pointer comes from a verified producer (M3.4 inlined
 /// `Vec`/`Box` `Global` scope); the late pass may discharge the claim.
 pub(crate) const CF_VERIFIED: u64 = 1 << 10;
+/// [LLM-generated] Init ABI i0.1 3.1 (`CF_Init`): the claimed bytes are claimed to hold an
+/// initialised value of the claimed type. Only with `CF_UNTRUSTED`, only for types with a
+/// non-null pointer (`init_needs_tags`); the late stage tag-checks the claim-derived
+/// non-null capability loads (CheriSpecLowering, `-cheri-init-claim-check`).
+/// [LLM-generated] `CF_CheckOnly` (MemAnnot.h): checked, never narrowed.
+pub(crate) const CF_CHECK_ONLY: u64 = 1 << 11;
+pub(crate) const CF_INIT: u64 = 1 << 12;
+/// [LLM-generated] RC-63: info word of a `"mem.free"` / `"mem.move"` fact rustc proves
+/// from the Rust types: status proved (bits 24..25 = 1), origin `type` (bits 10..12 = 4).
+/// Same layout as LLVM's `memannot::FactInfoBits` (not the claim flags above).
+pub(crate) const MEM_FACT_PROVED_TYPE: u64 = (1 << 24) | (4 << 10);
 
 // Check kinds (`CheckKind`), plus the R1 borrow flag.
 const CHK_INDEX: u64 = 0;
@@ -435,7 +454,17 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         let pointee = local_ty.builtin_deref(true).unwrap();
         let Some((bytes, _)) = self.mem_claim_bytes(bx, pointee, op.val) else { return op };
         let verified = self.cheri_verified_producer(self.current_source_scope.get());
-        let flags = CK_RAW_REF | CF_UNTRUSTED | if verified { CF_VERIFIED } else { 0 };
+        // [LLM-generated] Init ABI i0.1 4: a shared `&*raw` (the `[MaybeUninit<T>; N]` to
+        // `&[T; N]` buffer cast) or the `&mut *raw` of `ptr::drop_in_place` (dropping reads
+        // the value; drop glue itself takes `&mut T`) claims the pointee initialised. Not a
+        // plain `&mut *raw`: it may be the way the storage gets written.
+        let shared = matches!(op.layout.ty.kind(), ty::Ref(..)) && !op.layout.ty.is_mutable_ptr();
+        let in_drop = self.in_diagnostic_scope(self.current_source_scope.get(), "ptr_drop_in_place");
+        let init = (shared || in_drop) && self.init_needs_tags(pointee);
+        let flags = CK_RAW_REF
+            | CF_UNTRUSTED
+            | if verified { CF_VERIFIED } else { 0 }
+            | if init { CF_INIT } else { 0 };
         let val = self.mem_claim_val(bx, op.val, bytes, flags);
         OperandRef { val, layout: op.layout, move_annotation: None }
     }
@@ -452,6 +481,16 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             return op;
         }
         let src_ty = src_ty.peel_refs();
+        // [LLM-generated] Init ABI i0.1 4: `Box::<MaybeUninit<T>>::assume_init` is a transmute
+        // `Box<MaybeUninit<T>>` -> `Box<T>`: a check-only init claim on the box pointer.
+        if let Some(t) = self.box_assume_init_target(src_ty, op.layout.ty)
+            && self.init_needs_tags(t)
+        {
+            let Some((bytes, _)) = self.mem_claim_bytes(bx, t, op.val) else { return op };
+            let flags = CK_TRANSMUTE | CF_UNTRUSTED | CF_CHECK_ONLY | CF_INIT;
+            let val = self.mem_claim_val(bx, op.val, bytes, flags);
+            return OperandRef { val, layout: op.layout, move_annotation: None };
+        }
         let src_ok = match *src_ty.kind() {
             ty::RawPtr(..) => true,
             ty::Adt(adt, _) => {
@@ -483,14 +522,103 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         val: OperandValue<Bx::Value>,
         len: Bx::Value,
         scope: mir::SourceScope,
+        pointee: Ty<'tcx>,
     ) -> OperandValue<Bx::Value> {
         if !self.mem_claims() {
             return val;
         }
         let kind = if matches!(val, OperandValue::Pair(..)) { CK_SLICE } else { CK_REF };
         let verified = self.cheri_verified_producer(scope);
-        let flags = kind | CF_UNTRUSTED | if verified { CF_VERIFIED } else { 0 };
+        // [LLM-generated] Init ABI i0.1 4: the contract claim inside `ptr::read` (and so
+        // `MaybeUninit::assume_init_read`, which reads through it) claims `*src` initialised.
+        let init = self.in_diagnostic_scope(scope, "ptr_read") && self.init_needs_tags(pointee);
+        let flags = kind
+            | CF_UNTRUSTED
+            | if verified { CF_VERIFIED } else { 0 }
+            | if init { CF_INIT } else { 0 };
         self.mem_claim_val(bx, val, len, flags)
+    }
+
+    /// [LLM-generated] Init ABI i0.1 3.3: does a value of `ty` hold a capability that must be
+    /// tagged when it is initialised (a reference, `Box`, `NonNull` or fn pointer, directly or
+    /// in a struct, tuple, array or slice element)? Raw pointers, unions and enums (`Option<Box<T>>`
+    /// may be null) do not count.
+    pub(crate) fn init_needs_tags(&self, ty: Ty<'tcx>) -> bool {
+        self.init_needs_tags_at(ty, 0)
+    }
+
+    fn init_needs_tags_at(&self, ty: Ty<'tcx>, depth: u32) -> bool {
+        let tcx = self.cx.tcx();
+        if depth > 8 {
+            return false;
+        }
+        match *ty.kind() {
+            ty::Ref(..) | ty::FnPtr(..) => true,
+            ty::Array(e, _) | ty::Slice(e) => self.init_needs_tags_at(e, depth + 1),
+            ty::Tuple(ts) => ts.iter().any(|t| self.init_needs_tags_at(t, depth + 1)),
+            ty::Adt(adt, args) => {
+                if adt.is_box()
+                    || tcx.is_lang_item(adt.did(), rustc_hir::attrs::lang_items::LangItem::NonNull)
+                {
+                    return true;
+                }
+                if !adt.is_struct() {
+                    return false;
+                }
+                adt.non_enum_variant().fields.iter().any(|f| {
+                    let fty = tcx.normalize_erasing_regions(
+                        ty::TypingEnv::fully_monomorphized(),
+                        f.ty(tcx, args),
+                    );
+                    self.init_needs_tags_at(fty, depth + 1)
+                })
+            }
+            _ => false,
+        }
+    }
+
+    /// `Some(T)` if `src` points to a `MaybeUninit<T>` (`Box<MaybeUninit<T>, A>`,
+    /// `NonNull<MaybeUninit<T>>` or `*const/*mut MaybeUninit<T>`: MIR may have reduced the
+    /// `Box::<MaybeUninit<T>>::assume_init` transmute to its pointer field) and `dst` is
+    /// `Box<T, A>`.
+    fn box_assume_init_target(&self, src: Ty<'tcx>, dst: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        use rustc_hir::attrs::lang_items::LangItem;
+        let tcx = self.cx.tcx();
+        let ty::Adt(da, dargs) = dst.kind() else { return None };
+        if !da.is_box() {
+            return None;
+        }
+        let src_pointee = match *src.kind() {
+            ty::RawPtr(p, _) => p,
+            ty::Adt(a, args) if a.is_box() || tcx.is_lang_item(a.did(), LangItem::NonNull) => {
+                args.type_at(0)
+            }
+            _ => return None,
+        };
+        let ty::Adt(mu, muargs) = src_pointee.kind() else { return None };
+        if !tcx.is_lang_item(mu.did(), LangItem::MaybeUninit) {
+            return None;
+        }
+        let t = muargs.type_at(0);
+        (t == dargs.type_at(0)).then_some(t)
+    }
+
+    /// Whether `scope` is (transitively) inside an inlined instance of the diagnostic item
+    /// `name`, or this function is that item.
+    fn in_diagnostic_scope(&self, scope: mir::SourceScope, name: &str) -> bool {
+        let tcx = self.cx.tcx();
+        let is = |d| tcx.get_diagnostic_name(d).is_some_and(|n| n.as_str() == name);
+        let mut cur = Some(scope);
+        while let Some(sc) = cur {
+            let data = &self.mir.source_scopes[sc];
+            if let Some((inst, _)) = data.inlined
+                && is(inst.def_id())
+            {
+                return true;
+            }
+            cur = data.inlined_parent_scope;
+        }
+        is(self.instance.def_id())
     }
 
     /// The `"mem.check"` marker for the `Assert(BoundsCheck)` terminating `bb`, emitted
@@ -552,7 +680,8 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             )
         {
             self.mem_stats.frees += 1;
-            bx.set_next_call_mem_bundle("mem.free", &[p]);
+            // RC-63: the info word: a free rustc proves from the Rust types.
+            bx.set_next_call_mem_bundle("mem.free", &[p, bx.const_u64(MEM_FACT_PROVED_TYPE)]);
         }
         if let Some(loans) = self.mem_call_last_use.take() {
             self.mem_stats.last_use_calls += 1;
@@ -3369,15 +3498,35 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 if self.is_store_into_cap_ty(ty) {
                     let from_into_raw = self.mem_store_into_args.get(mir_i)
                         .is_some_and(|op| self.operand_from_into_raw(op, &mut Default::default()));
-                    let retain = if override_borrow {
-                        false
-                    } else if override_retain || from_into_raw {
-                        true
+                    let (retain, status) = if override_borrow {
+                        (false, FfiOwnStatus::Src)
+                    } else if override_retain {
+                        (true, FfiOwnStatus::Src)
+                    } else if from_into_raw {
+                        (true, FfiOwnStatus::Type)
+                    } else if matches!(ty.kind(), ty::Ref(..)) {
+                        (false, FfiOwnStatus::Type)
                     } else {
-                        false
+                        (false, FfiOwnStatus::Default)
                     };
-                    let tag = if retain { "mem.ffi_retain" } else { "mem.ffi_borrow" };
-                    bx.mem_pending_param_attr(llvm_i + off, tag);
+                    // A `valid_box` contract on the same raw pointer also carries the
+                    // allocator family ("mem.own" is one attribute per argument).
+                    // [LLM-generated] ABI u0.2 5.5: an ownership entry at a call site names
+                    // its family. A pointer from `into_raw` came from the Global allocator
+                    // (`Box::into_raw` exists only for `Box<T>`, i.e. `Box<T, Global>`), so
+                    // it says fam=__rust_alloc and the link check / LLVM family check can
+                    // compare it with the callee's consume (e.g. a C callee that frees it).
+                    let family = match &arg.mode {
+                        PassMode::Direct(a) | PassMode::Pair(a, _) => {
+                            a.regular.contains(ArgAttribute::BoxFamily)
+                        }
+                        _ => false,
+                    } || (from_into_raw && !override_borrow && !override_retain);
+                    bx.mem_pending_param_attr(
+                        llvm_i + off,
+                        "mem.own",
+                        ffi_own_value(retain, family, status),
+                    );
                 }
             }
             llvm_i += width;
@@ -5251,5 +5400,33 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             }
         }
         Some(true)
+    }
+}
+
+/// [LLM-generated] RC-63: where an FFI borrow/retain decision comes from.
+#[derive(Clone, Copy)]
+enum FfiOwnStatus {
+    /// The Rust type (a reference) or `into_raw`: proved.
+    Type,
+    /// `#[cheri::ffi_borrow]` / `#[cheri::ffi_retain]`: assumed, a source annotation.
+    Src,
+    /// rustc's default for a raw pointer: an assumed borrow.
+    Default,
+}
+
+/// [LLM-generated] RC-63: the `"mem.own"` value of an FFI argument (temporal ABI t0.2 3.1).
+fn ffi_own_value(retain: bool, family: bool, status: FfiOwnStatus) -> &'static str {
+    use FfiOwnStatus::*;
+    match (retain, family, status) {
+        (false, false, Type) => "k=borrow,st=proved,org=type",
+        (false, false, Src) => "k=borrow,st=assumed,org=src",
+        (false, false, Default) => "k=borrow,st=assumed",
+        (true, false, Type) => "k=retain,st=proved,org=type",
+        (true, false, Src | Default) => "k=retain,st=assumed,org=src",
+        (false, true, Type) => "k=borrow,fam=__rust_alloc,st=proved,org=type",
+        (false, true, Src) => "k=borrow,fam=__rust_alloc,st=assumed,org=src",
+        (false, true, Default) => "k=borrow,fam=__rust_alloc,st=assumed",
+        (true, true, Type) => "k=retain,fam=__rust_alloc,st=proved,org=type",
+        (true, true, Src | Default) => "k=retain,fam=__rust_alloc,st=assumed,org=src",
     }
 }

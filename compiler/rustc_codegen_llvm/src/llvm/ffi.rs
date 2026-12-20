@@ -2586,6 +2586,8 @@ unsafe extern "C" {
 
     pub(crate) fn LLVMRustWriteDiagnosticInfoToString(DI: &DiagnosticInfo, s: &RustString);
     pub(crate) fn LLVMRustGetDiagInfoKind(DI: &DiagnosticInfo) -> DiagnosticKind;
+    /// LLVM-C: 0 error, 1 warning, 2 remark, 3 note.
+    pub(crate) fn LLVMGetDiagInfoSeverity(DI: &DiagnosticInfo) -> c_uint;
 
     pub(crate) fn LLVMRustGetSMDiagnostic<'a>(
         DI: &'a DiagnosticInfo,

@@ -628,7 +628,8 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                     }
                 };
                 let len = args[1].immediate();
-                self.mem_contract_claim(bx, val, len, source_info.scope)
+                let pointee = instance.args.type_at(0);
+                self.mem_contract_claim(bx, val, len, source_info.scope, pointee)
             }
 
             _ => {

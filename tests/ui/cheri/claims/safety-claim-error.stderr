@@ -1,0 +1,4 @@
+error: SAFETY claim valid_slice(p, n) of sum_raw at $DIR/safety-claim-error.rs:12:1 is not proved at the call in 'from_raw'; enforced by a bounds narrow
+
+error: aborting due to 1 previous error
+

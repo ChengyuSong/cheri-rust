@@ -478,7 +478,22 @@ unsafe extern "C" fn diagnostic_handler(info: &DiagnosticInfo, user: *mut c_void
             .expect("non-UTF8 diagnostic");
             dcx.emit_err(FromLlvmDiag { message });
         }
-        llvm::diagnostic::UnknownDiagnostic(..) => {}
+        llvm::diagnostic::UnknownDiagnostic(di) => {
+            // [LLM-generated] RC-64: LLVM's cheri-safety-claims pass reports an unproven
+            // source SAFETY claim as a generic warning (an error under
+            // -Cllvm-args=-cheri-safety-claims=error). Other unknown kinds stay ignored.
+            let message = llvm::build_string(|s| unsafe {
+                llvm::LLVMRustWriteDiagnosticInfoToString(di, s)
+            })
+            .expect("non-UTF8 diagnostic");
+            if message.starts_with("SAFETY claim ") {
+                if unsafe { llvm::LLVMGetDiagInfoSeverity(di) } == 0 {
+                    dcx.emit_err(FromLlvmDiag { message });
+                } else {
+                    dcx.emit_warn(FromLlvmDiag { message });
+                }
+            }
+        }
     }
 }
 

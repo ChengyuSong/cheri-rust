@@ -2520,7 +2520,7 @@ options! {
     cheri_store_into: bool = (true, parse_bool, [TRACKED],
         "[LLM-generated] M7.1d B2a: emit `mem.store_into`(dest, cap) facts at          nameable local destinations of `ptr::read` / `ptr::write` and stores into          a field of a live local struct, for the late LLVM CHERI pass to null at          the source `mem.free` (default: yes; `no` is byte-identical to f88cb241;          CHERI targets only, also requires `-Zcheri-annotate`)"),
     cheri_ffi_narrow: bool = (true, parse_bool, [TRACKED],
-        "[LLM-generated] M7.1d B3a: emit `mem.ffi_borrow` / `mem.ffi_retain` parameter          attributes on data-capability arguments of `extern \"C\"` calls, for the late          LLVM CHERI pass to drop Global on borrow args (default: yes; `no` emits nothing;          CHERI targets only, also requires `-Zcheri-annotate`)"),
+        "[LLM-generated] M7.1d B3a: emit `\"mem.own\"` k=borrow / k=retain parameter          attributes on data-capability arguments of `extern \"C\"` calls, for the late          LLVM CHERI pass to drop Global on borrow args (default: yes; `no` emits nothing;          CHERI targets only, also requires `-Zcheri-annotate`)"),
     cheri_croot: bool = (true, parse_bool, [TRACKED],
         "[LLM-generated] M7.1d CR-1: emit a typic C-root table of C-visible          writable data-capability statics (stored from an `extern \"C\"` body          and/or exported as C data) for the late LLVM CHERI pass to walk at          `mem.free` (default: yes; `no` emits nothing and is byte-identical to          the merged B2b trees; CHERI targets only, also requires `-Zcheri-annotate`).          core/alloc/compiler_builtins are skipped; empty tables are not emitted"),
     cheri_wipe_cap_words: bool = (true, parse_bool, [TRACKED],
@@ -2620,7 +2620,7 @@ options! {
         "CHERI M3.2: also lower raw-pointer type contracts (`requires(valid_*)`, \
          `mem_contract`) on function definitions to the full C-mirror IR facts, including \
          `mem.alloc_inbounds` (unsound until M3.3 enforces the spatial part at entry; \
-         default: no, definitions only get `mem.range` and the canonical record)"),
+         default: no, definitions only get `mem.span` and the canonical record)"),
     cheri_export_entry_bounds: bool = (true, parse_bool, [TRACKED],
         "CHERI M3.0: in functions with a non-Rust ABI (callable from C), do not trust \
          safe-pointer parameters as `mem.alloc_inbounds`; instead narrow `&T`/`&mut T`/`&[T]`/\
