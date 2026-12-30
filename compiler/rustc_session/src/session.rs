@@ -1077,6 +1077,19 @@ impl Session {
         self.opts.unstable_opts.ub_checks.unwrap_or(self.opts.debug_assertions)
     }
 
+    /// [LLM-generated] Effective CHERI capability bounds-checking policy.
+    /// Purecap targets default to the sound default lowering (`Elide`) unless
+    /// explicitly overridden via `-Zcheri-cap-bounds-checks=...`.
+    pub fn cheri_cap_bounds_checks(&self) -> CheriCapBoundsChecks {
+        if let Some(v) = self.opts.unstable_opts.cheri_cap_bounds_checks {
+            v
+        } else if target_is_cheri_purecap(&self.target) {
+            CheriCapBoundsChecks::Elide
+        } else {
+            CheriCapBoundsChecks::Off
+        }
+    }
+
     pub fn contract_checks(&self) -> bool {
         self.opts.unstable_opts.contract_checks.unwrap_or(false)
     }
@@ -1736,7 +1749,11 @@ fn validate_commandline_args_with_session_available(sess: &Session) {
         sess.dcx().emit_err(diagnostics::BranchProtectionRequiresAArch64);
     }
 
-    if sess.opts.unstable_opts.cheri_cap_bounds_checks != CheriCapBoundsChecks::Off
+    if sess
+        .opts
+        .unstable_opts
+        .cheri_cap_bounds_checks
+        .is_some_and(|v| v != CheriCapBoundsChecks::Off)
         && !target_is_cheri_purecap(&sess.target)
     {
         sess.dcx().emit_err(diagnostics::CheriCapBoundsChecksRequiresPurecap);

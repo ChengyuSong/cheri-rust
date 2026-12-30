@@ -20,7 +20,9 @@ pub fn f(x: u64) -> u64 {
 // on-DAG: !{i32 8, !"cheri.memsafety.abi", i32 0}
 // on-DAG: !{i32 8, !"cheri.memsafety.profile", i32 1}
 // on-DAG: !{i32 6, !"cheri.memsafety.facts", ![[F:[0-9]+]]}
-// on-DAG: ![[F]] = !{!"free", !"move", !"loan", !"store_into", !"owning", !"ffi", !"wipe", !"roots"}
+// on-DAG: !{i32 4, !"cheri.bounds-policy", !"elide"}
+// on-DAG: !{i32 4, !"cheri.panic", !"abort"}
+// on-DAG: ![[F]] = !{!"free", !"move", !"loan", !"store_into", !"owning", !"ffi", !"bounds", !"wipe", !"roots"}
 // noreuse-DAG: !{i32 6, !"cheri.memsafety.facts", ![[F:[0-9]+]]}
-// noreuse-DAG: ![[F]] = !{!"free", !"move", !"loan", !"store_into", !"owning", !"ffi", !"wipe", !"roots", !"escape"}
+// noreuse-DAG: ![[F]] = !{!"free", !"move", !"loan", !"store_into", !"owning", !"ffi", !"bounds", !"wipe", !"roots", !"escape"}
 // off-NOT: cheri.memsafety

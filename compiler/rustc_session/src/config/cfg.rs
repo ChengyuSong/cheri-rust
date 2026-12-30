@@ -331,9 +331,11 @@ pub(crate) fn default_configuration(sess: &Session) -> Cfg {
         ins_none!(sym::ub_checks);
     }
 
-    // Set for `narrow` and `elide`. `off` leaves the cfg unset. The measurement-only
-    // drop flag does not set it: that mode is not capability narrowing.
-    if !matches!(sess.opts.unstable_opts.cheri_cap_bounds_checks, CheriCapBoundsChecks::Off) {
+    // Set for `narrow`, `elide`/`default`, and `ub`. `off` and `drop` leave the cfg unset.
+    if matches!(
+        sess.cheri_cap_bounds_checks(),
+        CheriCapBoundsChecks::Narrow | CheriCapBoundsChecks::Elide | CheriCapBoundsChecks::Ub
+    ) {
         ins_none!(sym::cheri_cap_bounds_checks);
     }
 
