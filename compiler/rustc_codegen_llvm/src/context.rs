@@ -175,6 +175,8 @@ pub(crate) struct FullCx<'ll, 'tcx> {
     pub mem_pending_last_use: RefCell<Option<Vec<u64>>>,
     /// M7.1d B3a: string parameter attributes for the next `call`/`invoke`.
     pub mem_pending_param_attrs: RefCell<Vec<(u32, &'static str, &'static str)>>,
+    /// [LLM-generated] Return attributes for the next call / invoke.
+    pub mem_pending_ret_attrs: RefCell<Vec<(&'static str, &'static str)>>,
     /// M7.1a: owner slots moved from. The fact, if any, is kept after the last
     /// full read of the slot. A partial or unknown read retires the slot with
     /// no fact: a fact that would precede a later read is worse than a miss.
@@ -320,13 +322,15 @@ pub(crate) unsafe fn create_module<'ll>(
     // (RISCVCheriBoundsLowering) makes every per-check decision.
     {
         use rustc_session::config::CheriCapBoundsChecks;
-        let policy = match sess.opts.unstable_opts.cheri_cap_bounds_checks {
+        let policy = match sess.cheri_cap_bounds_checks() {
             CheriCapBoundsChecks::Off => None,
             CheriCapBoundsChecks::Narrow => Some("narrow"),
             CheriCapBoundsChecks::Elide if sess.opts.unstable_opts.cheri_elide_upper_bound => {
                 Some("ub")
             }
             CheriCapBoundsChecks::Elide => Some("elide"),
+            CheriCapBoundsChecks::Ub => Some("ub"),
+            CheriCapBoundsChecks::Drop => Some("drop"),
         };
         if let Some(policy) = policy {
             llvm::add_module_flag_str(
@@ -334,6 +338,22 @@ pub(crate) unsafe fn create_module<'ll>(
                 llvm::ModuleFlagMergeBehavior::Override,
                 "cheri.bounds-policy",
                 policy,
+            );
+        }
+        // [LLM-generated] The panic strategy: the late CHERI pass removes a
+        // software bounds check (turning its panic into a trap) only under
+        // panic=abort, where no catcher can observe the difference.
+        if policy.is_some() {
+            let panic = match sess.panic_strategy() {
+                rustc_target::spec::PanicStrategy::Abort
+                | rustc_target::spec::PanicStrategy::ImmediateAbort => "abort",
+                rustc_target::spec::PanicStrategy::Unwind => "unwind",
+            };
+            llvm::add_module_flag_str(
+                llmod,
+                llvm::ModuleFlagMergeBehavior::Override,
+                "cheri.panic",
+                panic,
             );
         }
     }
@@ -363,7 +383,7 @@ pub(crate) unsafe fn create_module<'ll>(
         if z.cheri_ffi_narrow {
             facts.push("ffi");
         }
-        if z.cheri_cap_bounds_checks != CheriCapBoundsChecks::Off {
+        if sess.cheri_cap_bounds_checks() != CheriCapBoundsChecks::Off {
             facts.push("bounds");
         }
         if z.cheri_wipe_cap_words {
@@ -838,6 +858,7 @@ impl<'ll, 'tcx> CodegenCx<'ll, 'tcx> {
                 mem_pending_bundle: RefCell::new(None),
                 mem_pending_last_use: RefCell::new(None),
                 mem_pending_param_attrs: RefCell::new(Vec::new()),
+                mem_pending_ret_attrs: RefCell::new(Vec::new()),
                 mem_moves: RefCell::new(Vec::new()),
                 mem_call_frames: RefCell::new(Vec::new()),
                 objc_classrefs: Default::default(),

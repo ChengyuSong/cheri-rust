@@ -997,6 +997,7 @@ symbols! {
         ffi_borrow,
         ffi_const,
         ffi_pure,
+        ffi_ret_own,
         ffi_retain,
         ffi_returns_twice,
         ffr,

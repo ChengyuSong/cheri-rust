@@ -915,7 +915,7 @@ mod desc {
     pub(crate) const parse_deny_partial_mitigations: &str =
         super::mitigation_coverage::DeniedPartialMitigationKind::KINDS;
     pub(crate) const parse_rust_version: &str = "a rust version (`xx.yy.zz`)";
-    pub(crate) const parse_cheri_cap_bounds_checks: &str = "`off` (default), `narrow`, or `elide`";
+    pub(crate) const parse_cheri_cap_bounds_checks: &str = "`default` (purecap default), `off`, `narrow`, `elide`, `ub`, or `drop`";
 }
 
 pub mod parse {
@@ -978,15 +978,17 @@ pub mod parse {
     }
 
     pub(crate) fn parse_cheri_cap_bounds_checks(
-        slot: &mut CheriCapBoundsChecks,
+        slot: &mut Option<CheriCapBoundsChecks>,
         v: Option<&str>,
     ) -> bool {
-        *slot = match v {
+        *slot = Some(match v {
             Some("off") | Some("no") | Some("false") => CheriCapBoundsChecks::Off,
             Some("narrow") => CheriCapBoundsChecks::Narrow,
-            Some("elide") => CheriCapBoundsChecks::Elide,
+            Some("elide") | Some("default") => CheriCapBoundsChecks::Elide,
+            Some("ub") => CheriCapBoundsChecks::Ub,
+            Some("drop") => CheriCapBoundsChecks::Drop,
             _ => return false,
-        };
+        });
         true
     }
 
@@ -2433,17 +2435,18 @@ options! {
         "show all expected values in check-cfg diagnostics (default: no)"),
     checksum_hash_algorithm: Option<SourceFileHashAlgorithm> = (None, parse_cargo_src_file_hash, [TRACKED],
         "hash algorithm of source files used to check freshness in cargo (`blake3` or `sha256`)"),
-    cheri_cap_bounds_checks: CheriCapBoundsChecks = (
-        CheriCapBoundsChecks::Off,
+    cheri_cap_bounds_checks: Option<CheriCapBoundsChecks> = (
+        None,
         parse_cheri_cap_bounds_checks,
         [TRACKED],
         "on CHERI purecap targets, narrow capabilities where Rust checks bounds \
-         (`off` (default), `narrow`, or `elide`). With `narrow`, narrows the M2 annotations \
-         prove redundant (retained check + allocation-bounded base) are removed by LLVM's \
-         CheriSkipNarrow by default (allocation-level threat model); \
-         `-Cllvm-args=-cheri-skip-narrow=false` keeps every narrow (stronger mode). \
-         M5r R2: rustc passes the policy as the `cheri.bounds-policy` module flag and the \
-         late LLVM pass (CheriBoundsLowering) decides per check"
+         (`default` on purecap; overrides: `off`, `narrow`, `elide`, `ub`, `drop`). \
+         With `narrow`, narrows the M2 annotations prove redundant (retained check + \
+         allocation-bounded base) are removed by LLVM's CheriSkipNarrow by default \
+         (allocation-level threat model); `-Cllvm-args=-cheri-skip-narrow=false` keeps \
+         every narrow (stronger mode). M5r R2: rustc passes the policy as the \
+         `cheri.bounds-policy` module flag and the late LLVM pass (CheriBoundsLowering) \
+         decides per check"
     ),
     cheri_annotate: bool = (true, parse_bool, [TRACKED],
         "CHERI M5r: emit the target-neutral memory annotations (`\"mem.check\"` markers, \

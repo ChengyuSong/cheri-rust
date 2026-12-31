@@ -139,6 +139,10 @@ pub struct FunctionCx<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> {
     cheri_sites:
         rustc_data_structures::fx::FxHashMap<mir::BasicBlock, mem_annot::CheriIndexSite<'tcx>>,
 
+    /// [LLM-generated] Matched range-slice `slice_*index*fail` sites, keyed by fail block.
+    cheri_range_sites:
+        rustc_data_structures::fx::FxHashMap<mir::BasicBlock, mem_annot::CheriRangeSite<'tcx>>,
+
     /// M5r: `!mem.guard` ids for site accesses, keyed by the accessing block.
     mem_guards: rustc_data_structures::fx::FxHashMap<mir::BasicBlock, mem_annot::MemGuard<'tcx>>,
 
@@ -334,6 +338,7 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
         nop_landing_pads,
         current_source_scope: Cell::new(mir::OUTERMOST_SOURCE_SCOPE),
         cheri_sites: Default::default(),
+        cheri_range_sites: Default::default(),
         mem_guards: Default::default(),
         mem_guard_active: None,
         mem_call_bundle: None,
@@ -358,6 +363,7 @@ pub fn codegen_mir<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>>(
         mem_byte_term: 0,
     };
     fx.cheri_sites = fx.find_cheri_index_sites();
+    fx.cheri_range_sites = fx.find_cheri_range_sites();
     if !cx.tcx().sess.opts.unstable_opts.cheri_loan_ends {
         fx.mem_last_uses = fx.find_last_uses();
     }

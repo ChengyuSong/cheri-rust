@@ -53,15 +53,15 @@ pub fn revswap(a: &mut [Vec<u8>], b: &mut [Vec<u8>], n: usize) {
     }
 }
 
-// Negative: `&mut &mut [u64]` indexing is `(*(*a))[i]`. Derefer (required, even at
-// mir-opt-level 0) copies the outer reference into a temp immediately before the
-// indexed access. That copy is a real `Assign`, so the site stays unmatched:
-// null base, element size 0, kind 0, and no `!mem.guard`.
+// [LLM-generated] `&mut &mut [u64]` indexing is `(*(*a))[i]`. Derefer copies
+// the outer reference into a temp immediately before the indexed access;
+// `resolve_base_in_block` traces that copy back to `*a` so the site is matched
+// with a non-null base, element size 8, and `!mem.guard`.
 //
 // CHECK-LABEL: @blocked(
-// CHECK-NOT: !mem.guard
-// CHECK: "mem.check"(ptr addrspace(200) null, i64 {{[^,]+}}, i64 0, i64 {{[0-9]+}}, i64 0)
-// CHECK-NOT: !mem.guard
+// CHECK-DAG: "mem.check"(ptr addrspace(200) {{(nonnull )?%[^,)]+}}, i64 {{[^,]+}}, i64 8, i64 {{[0-9]+}}, i64 0)
+// CHECK-DAG: !mem.guard
+// CHECK-DAG: ret i64
 #[unsafe(no_mangle)]
 pub fn blocked(a: &mut &mut [u64], i: usize) -> u64 {
     a[i]

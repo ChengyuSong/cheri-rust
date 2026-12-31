@@ -260,7 +260,7 @@ impl<'a, 'tcx> TerminatorCodegenHelper<'tcx> {
         // `mem.ffi_borrow` / `mem.ffi_retain`).
         fx.mem_ffi_prepare(bx, fn_abi, instance);
         let call_scope = fx.mir[self.bb].terminator().source_info.scope;
-        fx.mem_prepare_call(bx, fn_abi, llargs, instance, call_scope);
+        fx.mem_prepare_call(bx, self.bb, fn_abi, llargs, instance, call_scope);
 
         if kind == CallKind::Tail {
             // The callee reads the by-move slot. Do not null it in the caller.

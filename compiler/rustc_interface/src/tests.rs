@@ -801,7 +801,7 @@ fn test_unstable_options_tracking_hash() {
             gcs: true,
         })
     );
-    tracked!(cheri_cap_bounds_checks, CheriCapBoundsChecks::Elide);
+    tracked!(cheri_cap_bounds_checks, Some(CheriCapBoundsChecks::Elide));
     tracked!(cheri_drop_bounds_checks, true);
     tracked!(codegen_backend, Some("abc".to_string()));
     tracked!(codegen_emit_retag, Some(CodegenRetagOptions::default()));

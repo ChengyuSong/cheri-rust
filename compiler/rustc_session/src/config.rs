@@ -3643,8 +3643,15 @@ pub enum CheriCapBoundsChecks {
     Off,
     /// Narrow the capability and keep the software check.
     Narrow,
-    /// Narrow the capability and drop the software check where the narrowing is exact.
+    /// Narrow the capability and drop the software check where the narrowing is exact
+    /// (the default lowering on CHERI purecap targets).
     Elide,
+    /// [LLM-generated] Hidden override: assume checked indices fit in bounds without
+    /// proving exactness (research/comparison only).
+    Ub,
+    /// [LLM-generated] Hidden override: drop software bounds checks without narrowing
+    /// (measurement only).
+    Drop,
 }
 
 /// `-Zpolonius` values, enabling the borrow checker polonius analysis, and which version: legacy,

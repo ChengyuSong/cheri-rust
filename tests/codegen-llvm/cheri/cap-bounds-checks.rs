@@ -7,6 +7,7 @@
 //@ compile-flags: -Copt-level=1
 // M5r R3 (D23): CHECKs below see the late CHERI pass decisions [LLM-generated].
 //@ compile-flags: -Cllvm-args=-cheri-bounds-lowering-in-opt
+//@ [off] compile-flags: -Zcheri-cap-bounds-checks=off
 //@ [narrow] compile-flags: -Zcheri-cap-bounds-checks=narrow -Cllvm-args=-cheri-skip-narrow=false
 //@ [elide] compile-flags: -Zcheri-cap-bounds-checks=elide
 //@ [drop] compile-flags: -Zcheri-drop-bounds-checks

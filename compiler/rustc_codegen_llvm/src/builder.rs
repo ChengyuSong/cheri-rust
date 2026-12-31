@@ -1119,6 +1119,11 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         self.cx.mem_pending_param_attrs.borrow_mut().push((index, name, value));
     }
 
+    fn mem_pending_ret_attr(&mut self, name: &'static str, value: &'static str) {
+        self.cx.mem_pending_ret_attrs.borrow_mut().push((name, value));
+    }
+
+
     fn mem_fact(&mut self, tag: &'static str, ops: &[&'ll Value]) {
         if mem_off("fact") {
             return;
@@ -2102,6 +2107,16 @@ impl<'a, 'll, 'tcx> Builder<'a, 'll, 'tcx> {
             crate::attributes::apply_to_callsite(
                 callsite,
                 llvm::AttributePlace::Argument(index),
+                &[attr],
+            );
+        }
+        // [LLM-generated] Return-side ownership marker of an extern "C" call.
+        let pending_ret = std::mem::take(&mut *self.cx.mem_pending_ret_attrs.borrow_mut());
+        for (name, value) in pending_ret {
+            let attr = llvm::CreateAttrStringValue(self.llcx, name, value);
+            crate::attributes::apply_to_callsite(
+                callsite,
+                llvm::AttributePlace::ReturnValue,
                 &[attr],
             );
         }

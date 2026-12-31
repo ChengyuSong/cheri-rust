@@ -73,6 +73,17 @@
 //!   nothing). The B2a r3 emit filter applies (no facts in core/alloc,
 //!   non-local monomorphized fns, or fmt/unwind/panic_impl).
 //!
+//! - [LLM-generated] `"mem.own"` return attribute on an `extern "C"` call
+//!   that returns a data pointer (a thin pointer or reference, not a
+//!   function pointer). By default it is `"k=borrowed,st=assumed"`: Rust
+//!   does not claim ownership of the result. `#[cheri::ffi_ret_own]` on the
+//!   extern fn or its extern block says Rust takes ownership of the result
+//!   and emits `"k=own,st=assumed,org=src"`. Both are assumed source-level
+//!   claims; the link check and the temporal checker compare them with the
+//!   C definition's inferred return fact, and ownership of the result comes
+//!   from the C definition's proved `k=own` fact. Same gates as the
+//!   argument facts above.
+//!
 //! - `call void @llvm.mem.fact() [ "mem.wipe_cap_words"(ptr, i64 len) ]`
 //!   immediately before the T-aware RawVec / Box / Rc-Arc final dealloc
 //!   call (M7.2a-w1), after element drop, with `len` equal to the returned
@@ -140,6 +151,8 @@ pub(crate) const MEM_FACT_PROVED_TYPE: u64 = (1 << 24) | (4 << 10);
 
 // Check kinds (`CheckKind`), plus the R1 borrow flag.
 const CHK_INDEX: u64 = 0;
+/// [LLM-generated] Range-slice bounds check (`slice_index_fail` / `slice_*_index_len_fail`).
+const CHK_RANGE_END: u64 = 2;
 const CHK_RAW_CHECKED: u64 = 5;
 /// R1 addition: the guarded operation is a borrow `&a[i]` (not an access), so the check
 /// cannot be replaced by a hardware fault at the access.
@@ -164,6 +177,25 @@ pub(crate) struct CheriIndexSite<'tcx> {
     pub alloc_inbounds: bool,
     /// The access is a borrow `&a[i]` / `&raw a[i]`.
     pub borrow: bool,
+    /// [LLM-generated] When `place.local` is a copy of a pre-existing slice
+    /// reference assigned in `target` before the access (e.g. `_t = copy ((*_p).0);
+    /// (*_t)[i]`), this holds the source place `(*_p).0` so `mem_check_marker` can
+    /// codegen the base pointer from the panic block without touching the pending local.
+    pub base_place: Option<mir::Place<'tcx>>,
+}
+
+/// [LLM-generated] One range-slice panic call site (`slice_index_fail` et al.),
+/// found on the MIR before codegen so `mem_prepare_call` can attach `"mem.check"`.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct CheriRangeSite<'tcx> {
+    /// Slice or array reference place whose base pointer is being range-indexed.
+    pub base_place: Option<mir::Place<'tcx>>,
+    /// Element type of the slice/array (for `elem_size`).
+    pub elem_ty: Option<Ty<'tcx>>,
+    /// Index of the `len` argument in the panic call's argument list.
+    pub len_arg_idx: usize,
+    /// Base capability is allocation-bounded (`mem.alloc_inbounds`).
+    pub alloc_inbounds: bool,
 }
 
 /// The `!mem.guard` to put on the index GEP of a site's access statement.
@@ -634,11 +666,15 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         let site = self.cheri_sites.get(&bb).copied();
         let (base, esz, kind) = match site {
             Some(site) => {
-                let base_ref = mir::PlaceRef {
-                    local: site.place.local,
-                    projection: &site.place.projection[..site.index_pos],
+                let base = if let Some(src) = site.base_place {
+                    self.codegen_operand(bx, &mir::Operand::Copy(src)).deref(bx.cx())
+                } else {
+                    let base_ref = mir::PlaceRef {
+                        local: site.place.local,
+                        projection: &site.place.projection[..site.index_pos],
+                    };
+                    self.codegen_place(bx, base_ref)
                 };
-                let base = self.codegen_place(bx, base_ref);
                 let elem = base.layout.field(bx.cx(), 0);
                 let p = base.val.llval;
                 if site.alloc_inbounds {
@@ -665,6 +701,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
     pub(crate) fn mem_prepare_call(
         &mut self,
         bx: &mut Bx,
+        bb: BasicBlock,
         fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
         llargs: &[Bx::Value],
         instance: Option<ty::Instance<'tcx>>,
@@ -672,6 +709,35 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
     ) {
         if let Some((tag, ops)) = self.mem_call_bundle.take() {
             bx.set_next_call_mem_bundle(tag, &ops);
+        } else if self.mem_annotate()
+            && let Some(rsite) = self.cheri_range_sites.get(&bb).copied()
+            && let Some(&raw_len) = llargs.get(rsite.len_arg_idx)
+        {
+            // [LLM-generated] Emit "mem.check" on range-slice panic calls
+            // (slice_index_fail et al.) with CHK_RANGE_END | CHKF_BORROW.
+            let id = self.mem_id(bb.index());
+            let i64t = bx.cx().type_i64();
+            let len = if bx.cx().val_ty(raw_len) == i64t {
+                raw_len
+            } else {
+                bx.intcast(raw_len, i64t, false)
+            };
+            let (base, esz) = match (rsite.base_place, rsite.elem_ty) {
+                (Some(bp), Some(ety)) => {
+                    let b = self.codegen_operand(bx, &mir::Operand::Copy(bp)).deref(bx.cx());
+                    let p = b.val.llval;
+                    if rsite.alloc_inbounds {
+                        bx.mem_fact("mem.alloc_inbounds", &[p]);
+                    }
+                    let elem = bx.cx().layout_of(ety);
+                    (p, elem.size.bytes())
+                }
+                _ => (bx.cx().const_null(bx.cx().type_ptr()), 0),
+            };
+            let cx = bx.cx();
+            let kind = CHK_RANGE_END | CHKF_BORROW;
+            let ops = [base, len, cx.const_u64(esz), cx.const_u64(id), cx.const_u64(kind)];
+            bx.set_next_call_mem_bundle("mem.check", &ops);
         } else if self.mem_annotate()
             && let Some(inst) = instance
             && let Some(&p) = llargs.first()
@@ -1011,6 +1077,199 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         sites
     }
 
+    /// [LLM-generated] Find range-slice panic call sites (`slice_index_fail`,
+    /// `slice_end_index_len_fail`, `slice_start_index_len_fail`) and trace the
+    /// slice or array base place from the dominating `PtrMetadata` or `Unsize`.
+    pub(crate) fn find_cheri_range_sites(&self) -> FxHashMap<BasicBlock, CheriRangeSite<'tcx>> {
+        let mut sites = FxHashMap::default();
+        if !self.mem_annotate() {
+            return sites;
+        }
+        let mir = self.mir;
+        let tcx = self.cx.tcx();
+        let typing_env = self.cx.typing_env();
+        let doms = mir.basic_blocks.dominators();
+
+        let slice_elem = |ty: Ty<'tcx>| -> Option<Ty<'tcx>> {
+            let ty = self.monomorphize(ty);
+            let inner = match *ty.kind() {
+                ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => inner,
+                _ => return None,
+            };
+            match *inner.kind() {
+                ty::Slice(elem) => Some(elem),
+                _ => None,
+            }
+        };
+        let array_len_elem = |ty: Ty<'tcx>| -> Option<(u64, Ty<'tcx>)> {
+            let ty = self.monomorphize(ty);
+            let inner = match *ty.kind() {
+                ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => inner,
+                _ => return None,
+            };
+            match *inner.kind() {
+                ty::Array(elem, len) => {
+                    let n = self.monomorphize(len).try_to_target_usize(tcx)?;
+                    Some((n, elem))
+                }
+                _ => None,
+            }
+        };
+
+        for (bb, data) in mir.basic_blocks.iter_enumerated() {
+            let mir::TerminatorKind::Call { ref func, ref args, .. } = data.terminator().kind
+            else {
+                continue;
+            };
+            let Some(c) = func.constant() else { continue };
+            let ty::FnDef(def_id, _) = *self.monomorphize(c.ty()).kind() else { continue };
+            let name = tcx.item_name(def_id);
+            let len_arg_idx = match name.as_str() {
+                "slice_index_fail" => 2,
+                "slice_end_index_len_fail" | "slice_start_index_len_fail" => 1,
+                _ => continue,
+            };
+            let Some(len_arg) = args.get(len_arg_idx) else { continue };
+
+            let mut base_place = None;
+            let mut elem_ty = None;
+
+            if let Some(len_local) = len_arg.node.place().and_then(|p| p.as_local()) {
+                // Trace `len_local = PtrMetadata(copy/move p)` in `bb` or its dominators.
+                let mut cur = Some(bb);
+                for _ in 0..6 {
+                    let Some(b) = cur else { break };
+                    let stmts = &mir[b].statements;
+                    let mut hit = None;
+                    for (idx, stmt) in stmts.iter().enumerate().rev() {
+                        let StatementKind::Assign(a) = &stmt.kind else { continue };
+                        if a.0.as_local() != Some(len_local) {
+                            continue;
+                        }
+                        if let Rvalue::UnaryOp(
+                            mir::UnOp::PtrMetadata,
+                            Operand::Copy(p) | Operand::Move(p),
+                        ) = &a.1
+                            && !p.projection.iter().any(|e| matches!(e, PlaceElem::Index(_)))
+                            && let Some(ety) = slice_elem(p.ty(mir, tcx).ty)
+                        {
+                            // Ensure `p.local` is not overwritten later in `b`.
+                            let overwritten = stmts[idx + 1..].iter().any(|s| {
+                                matches!(&s.kind, StatementKind::Assign(x) if x.0.as_local() == Some(p.local))
+                            });
+                            if !overwritten {
+                                hit = Some((*p, ety));
+                            }
+                        }
+                        break;
+                    }
+                    if let Some((p, ety)) = hit {
+                        base_place = Some(p);
+                        elem_ty = Some(ety);
+                        break;
+                    }
+                    cur = doms.immediate_dominator(b);
+                }
+            } else if let Some(n) = len_arg
+                .node
+                .constant()
+                .and_then(|k| self.monomorphize(k.const_).try_eval_target_usize(tcx, typing_env))
+            {
+                // Constant array length `N`: look for a unique dominating
+                // `Unsize` cast from `&[T; N]` / `&mut [T; N]`.
+                let mut cur = Some(bb);
+                for _ in 0..6 {
+                    let Some(b) = cur else { break };
+                    let mut hit: Option<(mir::Place<'tcx>, Ty<'tcx>)> = None;
+                    let mut ambig = false;
+                    for stmt in &mir[b].statements {
+                        let StatementKind::Assign(a) = &stmt.kind else { continue };
+                        if let Rvalue::Cast(
+                            mir::CastKind::PointerCoercion(
+                                rustc_middle::ty::adjustment::PointerCoercion::Unsize,
+                                _,
+                            ),
+                            Operand::Copy(arr) | Operand::Move(arr),
+                            _,
+                        ) = &a.1
+                            && !arr.projection.iter().any(|e| matches!(e, PlaceElem::Index(_)))
+                            && let Some((arr_n, ety)) = array_len_elem(arr.ty(mir, tcx).ty)
+                            && arr_n == n
+                        {
+                            if hit.is_some_and(|(prev, _)| prev != *arr) {
+                                ambig = true;
+                            } else {
+                                hit = Some((*arr, ety));
+                            }
+                        }
+                    }
+                    if !ambig && let Some((arr, ety)) = hit {
+                        base_place = Some(arr);
+                        elem_ty = Some(ety);
+                        break;
+                    }
+                    cur = doms.immediate_dominator(b);
+                }
+            }
+
+            let alloc_inbounds = base_place.is_some_and(|p| {
+                matches!(self.monomorphize(p.ty(mir, tcx).ty).kind(), ty::Ref(..))
+                    && !self.base_from_raw(p.local, 4)
+            });
+            sites.insert(bb, CheriRangeSite { base_place, elem_ty, len_arg_idx, alloc_inbounds });
+        }
+        sites
+    }
+
+    /// [LLM-generated] Trace a local assigned in `bb` before `before_stmt`
+    /// back to a pre-existing source place when it is a simple copy/move
+    /// (e.g. `_t = copy ((*_p).0)`), so `mem_check_marker` can codegen the
+    /// slice base from the panic block.
+    fn resolve_base_in_block(
+        &self,
+        bb: BasicBlock,
+        before_stmt: usize,
+        local: mir::Local,
+    ) -> Option<mir::Place<'tcx>> {
+        let mut src = None;
+        for stmt in &self.mir[bb].statements[..before_stmt] {
+            let StatementKind::Assign(a) = &stmt.kind else { continue };
+            if a.0.as_local() != Some(local) {
+                continue;
+            }
+            let cand = match &a.1 {
+                Rvalue::Use(Operand::Copy(p) | Operand::Move(p), _)
+                | Rvalue::CopyForDeref(p) => *p,
+                _ => return None,
+            };
+            if src.is_some() {
+                return None;
+            }
+            src = Some(cand);
+        }
+        let p = src?;
+        if self.assigned_in(bb, p.local)
+            || p.projection.iter().any(|e| matches!(e, PlaceElem::Index(_)))
+        {
+            return None;
+        }
+        Some(p)
+    }
+
+    /// [LLM-generated] True when `local` is assigned in `bb` (statement or
+    /// call destination). Such a local is still a pending operand while the
+    /// panic block of the check is codegen'd, so its place cannot be
+    /// codegen'd for a marker there.
+    fn assigned_in(&self, bb: BasicBlock, local: mir::Local) -> bool {
+        let data = &self.mir[bb];
+        let hit = |p: &mir::Place<'tcx>| p.as_local() == Some(local);
+        data.statements.iter().any(|s| match &s.kind {
+            StatementKind::Assign(a) => hit(&a.0),
+            _ => false,
+        }) || matches!(&data.terminator().kind,
+            mir::TerminatorKind::Call { destination, .. } if hit(destination))
+    }
+
     fn find_access(
         &self,
         target: BasicBlock,
@@ -1018,6 +1277,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         index: &Operand<'tcx>,
         uses: &IndexVec<mir::Local, u32>,
     ) -> Option<CheriIndexSite<'tcx>> {
+        let mut skipped_assign = false;
         for (k, stmt) in self.mir[target].statements.iter().enumerate() {
             match &stmt.kind {
                 StatementKind::StorageLive(_)
@@ -1058,6 +1318,19 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                         borrow_hit = true;
                     }
                     drop(consider);
+                    // [LLM-generated] The guarded access need not be the first
+                    // statement of the success block: e.g. the slice is first
+                    // copied out of a struct field (`_t = copy ((*_p).0)`)
+                    // and indexed afterwards. An assignment that neither
+                    // matches nor is ambiguous is skipped, and the walk goes
+                    // on to the next statement.
+                    if found.is_none() {
+                        skipped_assign = true;
+                        continue;
+                    }
+                    // [LLM-generated] A later access whose base local is
+                    // assigned in this success block cannot be named from
+                    // the panic block (pending operand): leave it unmatched.
                     let via_borrow = borrow_hit && found.is_some_and(|(q, _)| {
                         matches!(rvalue, Rvalue::Ref(_, _, p) | Rvalue::RawPtr(_, p) if *p == q)
                     });
@@ -1065,6 +1338,21 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                         return None;
                     }
                     let (place, index_pos) = found?;
+                    // [LLM-generated] When the base local is assigned in this
+                    // success block (e.g. `_t = copy ((*_p).0); (*_t)[i]`),
+                    // trace it back to the pre-existing source place so the
+                    // panic block can still emit the base pointer.
+                    let mut base_place = None;
+                    if skipped_assign && self.assigned_in(target, place.local) {
+                        if index_pos.0 == 1
+                            && matches!(place.projection.first(), Some(PlaceElem::Deref))
+                            && let Some(src) = self.resolve_base_in_block(target, k, place.local)
+                        {
+                            base_place = Some(src);
+                        } else {
+                            return None;
+                        }
+                    }
                     // LLVM may delete an access whose result is never used (or a store to a
                     // local that is never read), which would lose the fault along with the
                     // panic. Keep the check when MIR already shows that the access is dead.
@@ -1093,6 +1381,7 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                         raw_checked,
                         alloc_inbounds,
                         borrow: via_borrow,
+                        base_place,
                     });
                 }
                 // Anything else could be observable before the access.
@@ -3530,6 +3819,19 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 }
             }
             llvm_i += width;
+        }
+        // [LLM-generated] Return-side ownership marker (see the module doc).
+        if !fn_abi.ret.is_indirect() && matches!(fn_abi.ret.mode, PassMode::Direct(_)) {
+            let ret_ty = self.monomorphize(fn_abi.ret.layout.ty);
+            if self.is_store_into_cap_ty(ret_ty) {
+                let ret_own = instance
+                    .map(|i| self.ffi_item_has_attr(i.def_id(), sym::ffi_ret_own))
+                    .unwrap_or(false);
+                bx.mem_pending_ret_attr(
+                    "mem.own",
+                    if ret_own { "k=own,st=assumed,org=src" } else { "k=borrowed,st=assumed" },
+                );
+            }
         }
     }
 
