@@ -73,6 +73,17 @@
 //!   nothing). The B2a r3 emit filter applies (no facts in core/alloc,
 //!   non-local monomorphized fns, or fmt/unwind/panic_impl).
 //!
+//! - [LLM-generated] `"mem.own"` return attribute on an `extern "C"` call
+//!   that returns a data pointer (a thin pointer or reference, not a
+//!   function pointer). By default it is `"k=borrowed,st=assumed"`: Rust
+//!   does not claim ownership of the result. `#[cheri::ffi_ret_own]` on the
+//!   extern fn or its extern block says Rust takes ownership of the result
+//!   and emits `"k=own,st=assumed,org=src"`. Both are assumed source-level
+//!   claims; the link check and the temporal checker compare them with the
+//!   C definition's inferred return fact, and ownership of the result comes
+//!   from the C definition's proved `k=own` fact. Same gates as the
+//!   argument facts above.
+//!
 //! - `call void @llvm.mem.fact() [ "mem.wipe_cap_words"(ptr, i64 len) ]`
 //!   immediately before the T-aware RawVec / Box / Rc-Arc final dealloc
 //!   call (M7.2a-w1), after element drop, with `len` equal to the returned
@@ -3808,6 +3819,19 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 }
             }
             llvm_i += width;
+        }
+        // [LLM-generated] Return-side ownership marker (see the module doc).
+        if !fn_abi.ret.is_indirect() && matches!(fn_abi.ret.mode, PassMode::Direct(_)) {
+            let ret_ty = self.monomorphize(fn_abi.ret.layout.ty);
+            if self.is_store_into_cap_ty(ret_ty) {
+                let ret_own = instance
+                    .map(|i| self.ffi_item_has_attr(i.def_id(), sym::ffi_ret_own))
+                    .unwrap_or(false);
+                bx.mem_pending_ret_attr(
+                    "mem.own",
+                    if ret_own { "k=own,st=assumed,org=src" } else { "k=borrowed,st=assumed" },
+                );
+            }
         }
     }
 

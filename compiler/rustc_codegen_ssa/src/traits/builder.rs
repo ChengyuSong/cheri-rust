@@ -376,6 +376,10 @@ pub trait BuilderMethods<'a, 'tcx>:
     /// argument `index` of the next `call` / `invoke`.
     fn mem_pending_param_attr(&mut self, _index: u32, _name: &'static str, _value: &'static str) {}
 
+    /// [LLM-generated] Like `mem_pending_param_attr`, for the return
+    /// attribute of the next `call` / `invoke`.
+    fn mem_pending_ret_attr(&mut self, _name: &'static str, _value: &'static str) {}
+
     /// Remember that `slot` (`bytes` wide) was the source of an owner move and
     /// still holds the value. No fact is emitted yet.
     fn mem_move_track(&mut self, _slot: Self::Value, _bytes: u64) {}
