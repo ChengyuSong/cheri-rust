@@ -893,8 +893,10 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         // [LLM-generated] RC-71 (unified ABI u0.2 3.1 P5): `!mem.valid !{}` marks this
         // `!range` as a Rust validity guarantee; a bare `!range` (clang `_Bool`) is a
         // front-end assertion our passes do not take as a premise.
-        let k = self.cx.get_md_kind_id("mem.valid");
-        self.cx.set_metadata_node(load, k, &[]);
+        if self.cx.sess().opts.unstable_opts.cheri_annotate {
+            let k = self.cx.get_md_kind_id("mem.valid");
+            self.cx.set_metadata_node(load, k, &[]);
+        }
     }
 
     fn nonnull_metadata(&mut self, load: &'ll Value) {

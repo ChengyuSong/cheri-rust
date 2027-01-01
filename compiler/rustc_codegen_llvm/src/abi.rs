@@ -91,6 +91,10 @@ fn get_attrs<'ll>(
         ArgExtension::Sext => attrs.push(llvm::AttributeKind::SExt.create_attr(cx.llcx)),
     }
 
+    // [LLM-generated] Gate all CHERI mem.* attributes on -Zcheri-annotate so
+    // -Zcheri-annotate=no produces genuine stock LLVM IR.
+    let deref = this.pointee_size.bytes();
+    if cx.sess().opts.unstable_opts.cheri_annotate {
     // CHERI M2 (local prototype): semantic fact for CheriSkipNarrow, emitted at every opt level.
     if regular.contains(ArgAttribute::AllocInbounds) && !assumed {
         attrs.push(llvm::CreateAttrString(cx.llcx, "mem.alloc_inbounds"));
@@ -169,7 +173,6 @@ fn get_attrs<'ll>(
     }
     // RC-64: a `valid_ref` / `valid_ref_mut` parameter contract is one element, as an
     // assumed "mem.span" (was dereferenceable).
-    let deref = this.pointee_size.bytes();
     if assumed && deref != 0 && !matches!(place, AttributePlace::ReturnValue) {
         let acc = if regular.contains(ArgAttribute::ReadOnly) { "r" } else { "rw" };
         let nn = if regular.contains(ArgAttribute::NonNull) { ",nn" } else { "" };
@@ -180,6 +183,7 @@ fn get_attrs<'ll>(
         let v = format!("n=c1,esz={deref},acc={acc}{nn}{al},st=assumed,org=src");
         attrs.push(llvm::CreateAttrStringValue(cx.llcx, "mem.span", &v));
     }
+    } // cheri_annotate
     // Only apply remaining attributes when optimizing
     if cx.sess().opts.optimize != config::OptLevel::No && assumed {
         // A raw pointer or integer argument is `noundef` by Rust's validity rules,
@@ -629,11 +633,11 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                     String::new()
                 };
                 let v = format!("n=a{li},esz={},acc={acc}{nn}{al}{init},{status}", size.bytes());
-                attributes::apply_to_llfn(
+                if cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_llfn(
                     llfn,
                     place,
                     &[llvm::CreateAttrStringValue(cx.llcx, "mem.span", &v)],
-                );
+                ); }
             }
         };
         let cheri_len_range = |attrs: &ArgAttributes, place: AttributePlace, scalar: rustc_abi::Scalar| {
@@ -709,25 +713,25 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                 }
                 cheri_range(attrs, llvm::AttributePlace::ReturnValue, None, self.ret.layout.ty);
                 if let Some(v) = cheri_fixed_span(cx, attrs, self.ret.layout.ty) {
-                    attributes::apply_to_llfn(
+                    if cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_llfn(
                         llfn,
                         llvm::AttributePlace::ReturnValue,
                         &[llvm::CreateAttrStringValue(cx.llcx, "mem.span", &v)],
-                    );
+                    ); }
                 }
                 if let Some(v) = cheri_ret_own(attrs, false) {
-                    attributes::apply_to_llfn(
+                    if cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_llfn(
                         llfn,
                         llvm::AttributePlace::ReturnValue,
                         &[llvm::CreateAttrStringValue(cx.llcx, "mem.own", &v)],
-                    );
+                    ); }
                 }
                 if let Some(v) = cheri_ret_ptr_inits(cx, attrs, self.ret.layout.ty) {
-                    attributes::apply_to_llfn(
+                    if cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_llfn(
                         llfn,
                         llvm::AttributePlace::ReturnValue,
                         &[llvm::CreateAttrStringValue(cx.llcx, "mem.inits", &v)],
-                    );
+                    ); }
                 }
             }
             PassMode::Pair(a, _) => {
@@ -735,17 +739,17 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                     && matches!(scalar_a.primitive(), Primitive::Pointer(_))
                     && let Some(v) = cheri_ret_own(a, true)
                 {
-                    attributes::apply_to_llfn(
+                    if cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_llfn(
                         llfn,
                         llvm::AttributePlace::ReturnValue,
                         &[llvm::CreateAttrStringValue(cx.llcx, "mem.own", &v)],
-                    );
+                    ); }
                 } else if let Some(v) = cheri_agg_own_ret(cx, self.ret.layout) {
-                    attributes::apply_to_llfn(
+                    if cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_llfn(
                         llfn,
                         llvm::AttributePlace::ReturnValue,
                         &[llvm::CreateAttrStringValue(cx.llcx, "mem.own", &v)],
-                    );
+                    ); }
                 }
             }
             PassMode::Indirect { attrs, meta_attrs: _, address_space: _, mode } => {
@@ -757,25 +761,25 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                 );
                 attributes::apply_to_llfn(llfn, llvm::AttributePlace::Argument(i), &[sret]);
                 if let Some(v) = cheri_agg_own_slot(cx, self.ret.layout, false) {
-                    attributes::apply_to_llfn(
+                    if cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_llfn(
                         llfn,
                         llvm::AttributePlace::Argument(i),
                         &[llvm::CreateAttrStringValue(cx.llcx, "mem.own", &v)],
-                    );
+                    ); }
                 }
                 if let Some(v) = cheri_vec_fields_for_layout(cx, self.ret.layout, true) {
-                    attributes::apply_to_llfn(
+                    if cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_llfn(
                         llfn,
                         llvm::AttributePlace::Argument(i),
                         &[llvm::CreateAttrStringValue(cx.llcx, "mem.fields", &v)],
-                    );
+                    ); }
                 }
                 if let Some(v) = cheri_inits_for_layout(cx, self.ret.layout) {
-                    attributes::apply_to_llfn(
+                    if cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_llfn(
                         llfn,
                         llvm::AttributePlace::Argument(i),
                         &[llvm::CreateAttrStringValue(cx.llcx, "mem.inits", &v)],
-                    );
+                    ); }
                 }
                 if cx.sess().opts.optimize != config::OptLevel::No {
                     attributes::apply_to_llfn(
@@ -833,25 +837,25 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                     }
                     cheri_range(attrs, llvm::AttributePlace::Argument(i), None, arg.layout.ty);
                     if let Some(v) = cheri_fixed_span(cx, attrs, arg.layout.ty) {
-                        attributes::apply_to_llfn(
+                        if cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_llfn(
                             llfn,
                             llvm::AttributePlace::Argument(i),
                             &[llvm::CreateAttrStringValue(cx.llcx, "mem.span", &v)],
-                        );
+                        ); }
                     }
                     if let Some(v) = cheri_ref_vec_fields(cx, attrs, arg.layout.ty) {
-                        attributes::apply_to_llfn(
+                        if cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_llfn(
                             llfn,
                             llvm::AttributePlace::Argument(i),
                             &[llvm::CreateAttrStringValue(cx.llcx, "mem.fields", &v)],
-                        );
+                        ); }
                     }
                     if let Some(v) = cheri_mut_slot_own(cx, attrs, arg.layout.ty) {
-                        attributes::apply_to_llfn(
+                        if cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_llfn(
                             llfn,
                             llvm::AttributePlace::Argument(i),
                             &[llvm::CreateAttrStringValue(cx.llcx, "mem.own", &v)],
-                        );
+                        ); }
                     }
                 }
                 PassMode::Indirect {
@@ -862,11 +866,11 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                 } => {
                     let i = apply(attrs);
                     if let Some(v) = cheri_vec_fields_for_layout(cx, arg.layout, true) {
-                        attributes::apply_to_llfn(
+                        if cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_llfn(
                             llfn,
                             llvm::AttributePlace::Argument(i),
                             &[llvm::CreateAttrStringValue(cx.llcx, "mem.fields", &v)],
-                        );
+                        ); }
                     }
                     if cx.sess().opts.optimize != config::OptLevel::No {
                         attributes::apply_to_llfn(
@@ -1011,25 +1015,25 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
             PassMode::Direct(attrs) => {
                 attrs.apply_attrs_to_callsite(llvm::AttributePlace::ReturnValue, bx.cx, callsite);
                 if let Some(v) = cheri_fixed_span(bx.cx, attrs, self.ret.layout.ty) {
-                    attributes::apply_to_callsite(
+                    if bx.cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_callsite(
                         callsite,
                         llvm::AttributePlace::ReturnValue,
                         &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.span", &v)],
-                    );
+                    ); }
                 }
                 if let Some(v) = cheri_ret_own(attrs, false) {
-                    attributes::apply_to_callsite(
+                    if bx.cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_callsite(
                         callsite,
                         llvm::AttributePlace::ReturnValue,
                         &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.own", &v)],
-                    );
+                    ); }
                 }
                 if let Some(v) = cheri_ret_ptr_inits(bx.cx, attrs, self.ret.layout.ty) {
-                    attributes::apply_to_callsite(
+                    if bx.cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_callsite(
                         callsite,
                         llvm::AttributePlace::ReturnValue,
                         &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.inits", &v)],
-                    );
+                    ); }
                 }
             }
             PassMode::Pair(a, _) => {
@@ -1037,17 +1041,17 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                     && matches!(scalar_a.primitive(), Primitive::Pointer(_))
                     && let Some(v) = cheri_ret_own(a, true)
                 {
-                    attributes::apply_to_callsite(
+                    if bx.cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_callsite(
                         callsite,
                         llvm::AttributePlace::ReturnValue,
                         &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.own", &v)],
-                    );
+                    ); }
                 } else if let Some(v) = cheri_agg_own_ret(bx.cx, self.ret.layout) {
-                    attributes::apply_to_callsite(
+                    if bx.cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_callsite(
                         callsite,
                         llvm::AttributePlace::ReturnValue,
                         &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.own", &v)],
-                    );
+                    ); }
                 }
             }
             PassMode::Indirect { attrs, meta_attrs: _, address_space: _, mode } => {
@@ -1059,25 +1063,25 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                 );
                 attributes::apply_to_callsite(callsite, llvm::AttributePlace::Argument(i), &[sret]);
                 if let Some(v) = cheri_agg_own_slot(bx.cx, self.ret.layout, false) {
-                    attributes::apply_to_callsite(
+                    if bx.cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_callsite(
                         callsite,
                         llvm::AttributePlace::Argument(i),
                         &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.own", &v)],
-                    );
+                    ); }
                 }
                 if let Some(v) = cheri_vec_fields_for_layout(bx.cx, self.ret.layout, true) {
-                    attributes::apply_to_callsite(
+                    if bx.cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_callsite(
                         callsite,
                         llvm::AttributePlace::Argument(i),
                         &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.fields", &v)],
-                    );
+                    ); }
                 }
                 if let Some(v) = cheri_inits_for_layout(bx.cx, self.ret.layout) {
-                    attributes::apply_to_callsite(
+                    if bx.cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_callsite(
                         callsite,
                         llvm::AttributePlace::Argument(i),
                         &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.inits", &v)],
-                    );
+                    ); }
                 }
             }
             PassMode::Cast { cast, pad_i32_count: _ } => {
@@ -1129,25 +1133,25 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                 PassMode::Direct(attrs) => {
                     let i = apply(bx.cx, attrs);
                     if let Some(v) = cheri_fixed_span(bx.cx, attrs, arg.layout.ty) {
-                        attributes::apply_to_callsite(
+                        if bx.cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_callsite(
                             callsite,
                             llvm::AttributePlace::Argument(i),
                             &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.span", &v)],
-                        );
+                        ); }
                     }
                     if let Some(v) = cheri_ref_vec_fields(bx.cx, attrs, arg.layout.ty) {
-                        attributes::apply_to_callsite(
+                        if bx.cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_callsite(
                             callsite,
                             llvm::AttributePlace::Argument(i),
                             &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.fields", &v)],
-                        );
+                        ); }
                     }
                     if let Some(v) = cheri_mut_slot_own(bx.cx, attrs, arg.layout.ty) {
-                        attributes::apply_to_callsite(
+                        if bx.cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_callsite(
                             callsite,
                             llvm::AttributePlace::Argument(i),
                             &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.own", &v)],
-                        );
+                        ); }
                     }
                 }
                 PassMode::Indirect {
@@ -1158,11 +1162,11 @@ impl<'ll, 'tcx> FnAbiLlvmExt<'ll, 'tcx> for FnAbi<'tcx, Ty<'tcx>> {
                 } => {
                     let i = apply(bx.cx, attrs);
                     if let Some(v) = cheri_vec_fields_for_layout(bx.cx, arg.layout, true) {
-                        attributes::apply_to_callsite(
+                        if bx.cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_callsite(
                             callsite,
                             llvm::AttributePlace::Argument(i),
                             &[llvm::CreateAttrStringValue(bx.cx.llcx, "mem.fields", &v)],
-                        );
+                        ); }
                     }
                 }
                 PassMode::Indirect {
@@ -1534,14 +1538,14 @@ pub(crate) fn cheri_apply_claim_sites<'ll, 'tcx>(
                 (format!("n={n},esz={},acc={acc},nn{al},st=assumed,org=src", l.size.bytes()), claim)
             };
             let src = format!("{claim} of {callee} at {at}");
-            attributes::apply_to_callsite(
+            if cx.sess().opts.unstable_opts.cheri_annotate { attributes::apply_to_callsite(
                 callsite,
                 llvm::AttributePlace::Argument(lp),
                 &[
                     llvm::CreateAttrStringValue(cx.llcx, "mem.span", &span),
                     llvm::CreateAttrStringValue(cx.llcx, "mem.claim.src", &src),
                 ],
-            );
+            ); }
             if caller_is_lib {
                 attributes::apply_to_callsite(
                     callsite,

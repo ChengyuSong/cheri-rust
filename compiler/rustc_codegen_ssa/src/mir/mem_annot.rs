@@ -361,9 +361,23 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
         args: &mut [LocalRef<'tcx, Bx::Value>],
     ) {
         let tcx = self.cx.tcx();
-        if !self.mem_annotate()
+        let rustic = self.fn_abi.conv.is_rustic_abi();
+        // [LLM-generated] Only emit the rustic-ABI slice-param claim on
+        // non-exported (internal) functions, where DAE could otherwise drop an
+        // unused slice-length arg and shift "mem.span" indices.
+        let rustic_internal = rustic
+            && self.instance.def_id().as_local().is_some_and(|ldid| {
+                !tcx.effective_visibilities(()).is_exported(ldid)
+                    && !tcx.codegen_fn_attrs(self.instance.def_id())
+                        .flags
+                        .contains(CodegenFnAttrFlags::NO_MANGLE)
+            });
+        if rustic {
+            if !self.mem_claims() || !rustic_internal {
+                return;
+            }
+        } else if !self.mem_annotate()
             || !tcx.sess.opts.unstable_opts.cheri_export_entry_bounds
-            || self.fn_abi.conv.is_rustic_abi()
         {
             return;
         }
@@ -372,6 +386,17 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             let Some(lref) = args.get_mut(i) else { break };
             let ty = self.monomorphize(mir.local_decls[local].ty);
             let (pointee, nullable) = match *ty.kind() {
+                // [LLM-generated] On rustic-ABI functions, claim slice/str ref
+                // parameters so the length argument stays live across DAE (and
+                // LLVM narrows unless every caller is known to already narrow).
+                ty::Ref(_, pointee, _) if rustic => {
+                    if matches!(pointee.kind(), ty::Slice(_) | ty::Str) {
+                        (pointee, false)
+                    } else {
+                        continue;
+                    }
+                }
+                _ if rustic => continue,
                 ty::Ref(_, pointee, _) => (pointee, false),
                 _ if ty.is_box_global(tcx) => (ty.expect_boxed_ty(), false),
                 ty::Adt(adt, gargs)
@@ -497,6 +522,85 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
             | CF_UNTRUSTED
             | if verified { CF_VERIFIED } else { 0 }
             | if init { CF_INIT } else { 0 };
+        let val = self.mem_claim_val(bx, op.val, bytes, flags);
+        OperandRef { val, layout: op.layout, move_annotation: None }
+    }
+
+    /// [LLM-generated] Subobject claim for `&place` / `&mut place` / `&raw place`
+    /// when `place.projection` narrows to a strictly smaller field or subslice
+    /// (e.g. `&mut s.hdr`, `&o.inner.x`, slice-pattern subslices). Emits
+    /// `llvm.mem.claim` without `CF_VERIFIED` so CHERI narrows the capability to
+    /// the subobject extent even when the outer container is allocation-bounded.
+    pub(crate) fn mem_subobject_claim(
+        &mut self,
+        bx: &mut Bx,
+        place: mir::Place<'tcx>,
+        op: OperandRef<'tcx, Bx::Value>,
+    ) -> OperandRef<'tcx, Bx::Value> {
+        if !self.mem_claims() || place.projection.is_empty() {
+            return op;
+        }
+        let tcx = self.cx.tcx();
+        let local_ty = self.monomorphize(self.mir.local_decls[place.local].ty);
+        let mut cur = mir::PlaceTy::from_ty(local_ty);
+        let mut narrowed_subobj = false;
+        for elem in place.projection {
+            let next = cur.projection_ty(tcx, elem);
+            match elem {
+                PlaceElem::Subslice { .. } => {
+                    narrowed_subobj = true;
+                }
+                PlaceElem::Field(..) => {
+                    let cur_ty = self.monomorphize(cur.ty);
+                    let next_ty = self.monomorphize(next.ty);
+                    if !cur_ty.is_sized(tcx, bx.typing_env())
+                        || !next_ty.is_sized(tcx, bx.typing_env())
+                    {
+                        narrowed_subobj = true;
+                    } else if bx.layout_of(next_ty).size < bx.layout_of(cur_ty).size {
+                        narrowed_subobj = true;
+                    }
+                }
+                _ => {}
+            }
+            cur = next;
+        }
+        if !narrowed_subobj {
+            return op;
+        }
+        let Some(pointee) = op.layout.ty.builtin_deref(true) else {
+            return op;
+        };
+        let Some((bytes, _)) = self.mem_claim_bytes(bx, pointee, op.val) else {
+            return op;
+        };
+        let flags = CK_RAW_REF | CF_UNTRUSTED;
+        let val = self.mem_claim_val(bx, op.val, bytes, flags);
+        OperandRef { val, layout: op.layout, move_annotation: None }
+    }
+
+    /// [LLM-generated] Subslice claim on `AggregateKind::RawPtr` constructing a
+    /// slice or `str` fat pointer (the common MIR point for safe range indexing,
+    /// `split_at[_mut]`, `chunks*`, and `slice_from_raw_parts[_mut]` that
+    /// survives inlining and MIR RefProp). Emits `llvm.mem.claim` without
+    /// `CF_VERIFIED` so subslices are narrowed to their exact byte extent.
+    pub(crate) fn mem_raw_slice_claim(
+        &mut self,
+        bx: &mut Bx,
+        pointee_ty: Ty<'tcx>,
+        op: OperandRef<'tcx, Bx::Value>,
+    ) -> OperandRef<'tcx, Bx::Value> {
+        if !self.mem_claims() {
+            return op;
+        }
+        let pointee = self.monomorphize(pointee_ty);
+        if !matches!(pointee.kind(), ty::Slice(_) | ty::Str) {
+            return op;
+        }
+        let Some((bytes, _)) = self.mem_claim_bytes(bx, pointee, op.val) else {
+            return op;
+        };
+        let flags = CK_RAW_REF | CF_UNTRUSTED;
         let val = self.mem_claim_val(bx, op.val, bytes, flags);
         OperandRef { val, layout: op.layout, move_annotation: None }
     }
