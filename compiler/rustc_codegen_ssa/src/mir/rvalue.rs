@@ -638,6 +638,8 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 let op = self.codegen_place_to_pointer(bx, place, mk_ref);
                 // M5r: `&*raw` / `&mut *raw` is a raw -> typed conversion: claim.
                 let op = self.mem_raw_ref_claim(bx, place, op);
+                // [LLM-generated] Narrow field / subslice projections to their exact extent.
+                let op = self.mem_subobject_claim(bx, place, op);
                 if self.cx.tcx().sess.opts.unstable_opts.codegen_emit_retag.is_some() {
                     self.codegen_retag_operand(bx, op, false)
                 } else {
@@ -657,7 +659,9 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                 let mk_ptr = move |tcx: TyCtxt<'tcx>, ty: Ty<'tcx>| {
                     Ty::new_ptr(tcx, ty, kind.to_mutbl_lossy())
                 };
-                self.codegen_place_to_pointer(bx, place, mk_ptr)
+                let op = self.codegen_place_to_pointer(bx, place, mk_ptr);
+                // [LLM-generated] Narrow raw pointers to struct fields / subslices.
+                self.mem_subobject_claim(bx, place, op)
             }
 
             mir::Rvalue::BinaryOp(op_with_overflow, (ref lhs, ref rhs))
@@ -848,7 +852,13 @@ impl<'a, 'tcx, Bx: BuilderMethods<'a, 'tcx>> FunctionCx<'a, 'tcx, Bx> {
                         if let Some((tag_field, tag_imm)) = maybe_tag_value {
                             builder.insert_imm(tag_field, tag_imm);
                         }
-                        builder.build(bx.cx())
+                        let op = builder.build(bx.cx());
+                        // [LLM-generated] Claim exact extent on slice / str raw-pointer aggregates.
+                        if let mir::AggregateKind::RawPtr(pointee_ty, _) = **kind {
+                            self.mem_raw_slice_claim(bx, pointee_ty, op)
+                        } else {
+                            op
+                        }
                     }
                 }
             }

@@ -26,11 +26,15 @@ use alloc::vec::Vec;
 // CHECK-LABEL: @vec_index(
 #[no_mangle]
 pub fn vec_index(v: &Vec<u64>, i: usize) -> u64 {
-    // noskip: @llvm.cheri.cap.bounds.set.i64({{.*}}!cheri.access_narrow
+    // [LLM-generated] Vec::as_slice emits a raw-slice claim narrowing to len*8
+    // (excluding spare capacity), so contract_narrow runs before the access check.
+    // noskip: @llvm.cheri.cap.bounds.set.i64({{.*}}!cheri.{{(access|contract)}}_narrow
     // noskip: panic_bounds_check
-    // skip-NOT: llvm.cheri.cap.bounds.set
+    // skip: @llvm.cheri.cap.bounds.set.i64({{.*}}!cheri.contract_narrow
+    // skip-NOT: !cheri.access_narrow
     // skip: panic_bounds_check
-    // untrusted-NOT: llvm.cheri.cap.bounds.set
+    // untrusted: @llvm.cheri.cap.bounds.set.i64({{.*}}!cheri.contract_narrow
+    // untrusted-NOT: !cheri.access_narrow
     // untrusted-NOT: !mem.alloc_inbounds
     // untrusted: getelementptr inbounds
     // untrusted: panic_bounds_check
@@ -43,7 +47,8 @@ pub fn vec_index_mut(v: &mut Vec<u64>, i: usize) {
     // M5r R3 (D23): the DerefMut slice claim narrows first; the check narrow of the same
     // bytes is then not repeated.
     // noskip: @llvm.cheri.cap.bounds.set.i64({{.*}}!cheri.{{(access|contract)}}_narrow
-    // skip-NOT: llvm.cheri.cap.bounds.set
+    // skip: @llvm.cheri.cap.bounds.set.i64({{.*}}!cheri.contract_narrow
+    // skip-NOT: !cheri.access_narrow
     // untrusted-NOT: !mem.alloc_inbounds
     // CHECK: ret void
     v[i] += 1
@@ -52,9 +57,12 @@ pub fn vec_index_mut(v: &mut Vec<u64>, i: usize) {
 // CHECK-LABEL: @string_byte(
 #[no_mangle]
 pub fn string_byte(s: &String, i: usize) -> u8 {
-    // noskip: @llvm.cheri.cap.bounds.set.i64({{.*}}!cheri.access_narrow
-    // skip-NOT: llvm.cheri.cap.bounds.set
-    // untrusted-NOT: llvm.cheri.cap.bounds.set
+    // [LLM-generated] String::as_bytes emits a raw-slice claim narrowing to len.
+    // noskip: @llvm.cheri.cap.bounds.set.i64({{.*}}!cheri.{{(access|contract)}}_narrow
+    // skip: @llvm.cheri.cap.bounds.set.i64({{.*}}!cheri.contract_narrow
+    // skip-NOT: !cheri.access_narrow
+    // untrusted: @llvm.cheri.cap.bounds.set.i64({{.*}}!cheri.contract_narrow
+    // untrusted-NOT: !cheri.access_narrow
     // CHECK: ret i8
     s.as_bytes()[i]
 }
@@ -76,8 +84,10 @@ pub fn vec_sum(v: &Vec<u64>) -> u64 {
     // M5r R3 (D23): the generic passes prove `i < len` and delete the check (and its marker)
     // before the late pass, so noskip has nothing left to narrow here (M5.0 narrowed early).
     // Recorded as an open decision in RESULTS-m5r.3.md.
-    // noskip-NOT: llvm.cheri.cap.bounds.set
-    // skip-NOT: llvm.cheri.cap.bounds.set
+    // [LLM-generated] Vec::as_slice emits a raw-slice contract_narrow even when
+    // the loop bounds check is elided; no access_narrow is emitted.
+    // noskip-NOT: !cheri.access_narrow
+    // skip-NOT: !cheri.access_narrow
     // CHECK: ret i64
     let mut s = 0;
     for i in 0..v.len() {
